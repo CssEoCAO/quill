@@ -121,7 +121,7 @@ Checked with `cargo tree -i` and the crates.io index. The task named five;
 ## Checks (Linux cloud)
 
 - `cargo metadata --locked`: pass.
-- Guard scripts: the 17 that take no argument pass. `check-bundle-dlopen.py`,
+- Guard scripts: the 18 that take no argument pass. `check-bundle-dlopen.py`,
   `check-bundle-elf.sh`, `check-bundle-macho.sh` and `check-ffmpeg-tools.sh`
   need a built package and were not run.
 - `cargo fmt --check`: pass.
