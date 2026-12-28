@@ -83,6 +83,9 @@ pub(crate) fn next_tab_stop(x: f64, stop: f64) -> f64 {
 }
 
 /// [`next_tab_stop`], or `None` when a start up to `error` away from `x` could end on another stop.
+///
+/// QUILL: only upstream's width cache asks, which Quill's `row_wrap.rs` replaces.
+#[cfg(test)]
 pub(crate) fn certain_tab_stop(x: f64, error: f64, stop: f64) -> Option<f64> {
     let start = snapped(x);
     let end = stop * ((start / stop).floor() + 1.);

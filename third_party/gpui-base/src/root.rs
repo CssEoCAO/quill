@@ -208,7 +208,10 @@ impl Root {
             // nothing: an app that keeps the handle keeps it focused.
             let focused = window.focused(cx);
             if event.action.is_some()
-                || window.window_handle() != window_handle
+                // QUILL: or in the window that took this one over
+                // (`Window::take_over`, a GPU reset).
+                || cx.replacing_window_id(window_handle.window_id())
+                    != window.window_handle().window_id()
                 || focused
                     .as_ref()
                     .is_some_and(|focus| focus.is_rendered(window))
