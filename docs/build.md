@@ -2,7 +2,7 @@
 
 Pinned toolchain: **Rust 1.100.1** (`rust-toolchain.toml`; also the MSRV, since Quill uses 1.100 std APIs).  
 UI: **gpui-kit 0.8.1**.  
-TDLib schema/runtime: **1.8.72** at `ba53e6aefe05047ca11c476bfad519c5d580e7d5`.
+TDLib schema/runtime: **1.8.73** at `61f2c63ee8aa0020f00d1d937b3eefb47a466767`.
 
 ## Developer (synthetic UI, no Telegram login)
 
