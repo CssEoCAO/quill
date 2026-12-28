@@ -1,6 +1,3 @@
-// Modified by the Quill project (2026) from gpui-base 0.7.3 (Apache-2.0):
-// bidirectional text support and formatting spans in the input engine. See
-// third_party/gpui-base/QUILL-CHANGES.md.
 use crate::input::{
     DiagnosticColors, DiagnosticEntry, DiagnosticSeverity, DiagnosticTag, DisplayMap,
     EditorLineNumberRenderer, FoldRange, InputExtras as _, InputModeKind, OverviewRulerLane,
@@ -9,29 +6,28 @@ use gpui::Corners;
 use gpui::Half;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Edges, Element, ElementId,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId,
     ElementInputHandler, Entity, GlobalElementId,
 };
 use gpui::{
     HighlightStyle, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, LayoutId,
     LongPressEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement as _, Path,
     Pixels, Point, Position, ShapedLine, SharedString, Size, StrikethroughStyle, Style,
-    Styled as _, TextAlign, TextRun, TextStyle, TouchDragEvent, TouchPhase, UnderlineStyle, Window,
-    fill, point, px, relative, size,
+    Styled as _, TextAlign, TextRun, TextStyle, TouchDragEvent, TouchPhase, TruncateFrom,
+    UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
 use ropey::Rope;
 use smallvec::SmallVec;
-use std::{collections::BTreeSet, ops::Range, rc::Rc};
+use std::{collections::BTreeSet, ops::Range, rc::Rc, time::Duration};
+use web_time::Instant;
 
 use crate::{
     Scrollbar, ScrollbarPlacement, Side,
     input::{
         RopeExt as _,
         blink_cursor::CURSOR_WIDTH,
-        display_map::{
-            BidiLine, FontSpan, InputLine, LineLayout, LineWindow, Paragraph, fragment_from_shaped,
-            mirror_neutral_run, starts_rtl,
-        },
+        display_map::{FontSpan, InputLine, LineLayout, WINDOWED_LINE_MIN_BYTES},
+        long_lines::window_columns,
     },
 };
 
@@ -109,8 +105,6 @@ fn diagnostic_highlights<'a>(
 }
 
 const BOTTOM_MARGIN_ROWS: usize = 3;
-/// Rows shaped past a screenful of rows on each side of the viewport of a long line.
-const ROW_MARGIN: usize = 8;
 pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
 const FOLD_ICON_WIDTH: Pixels = px(14.);
@@ -237,35 +231,6 @@ fn compose_decorations(
     Some(combine_highlights(styles, visible_decorations))
 }
 
-/// `range` cut where a span's font family starts or ends, each piece with the
-/// family over it (Quill patch).
-fn split_by_families(
-    range: &Range<usize>,
-    families: &[(Range<usize>, SharedString)],
-) -> SmallVec<[(Range<usize>, Option<SharedString>); 1]> {
-    let mut cuts: SmallVec<[usize; 4]> = smallvec::smallvec![range.start, range.end];
-    for (r, _) in families {
-        if r.start < range.end && range.start < r.end {
-            cuts.push(r.start.clamp(range.start, range.end));
-            cuts.push(r.end.clamp(range.start, range.end));
-        }
-    }
-    if cuts.len() == 2 {
-        return smallvec::smallvec![(range.clone(), None)];
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
-    cuts.windows(2)
-        .map(|w| {
-            let family = families
-                .iter()
-                .find(|(r, _)| r.start <= w[0] && w[0] < r.end)
-                .map(|(_, family)| family.clone());
-            (w[0]..w[1], family)
-        })
-        .collect()
-}
-
 fn compose_decoration_collections<'a>(
     mut styles: Vec<(Range<usize>, HighlightStyle)>,
     collections: impl IntoIterator<Item = &'a [TextDecoration]>,
@@ -288,7 +253,177 @@ fn compose_decoration_collections<'a>(
     (!styles.is_empty()).then_some(styles)
 }
 
+/// How long a frame may spend wrapping after a wrap width or font change. The lines on screen are
+/// wrapped even past it, and the lines off screen one at least.
+const WRAP_BUDGET: Duration = Duration::from_millis(4);
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`WRAP_BUDGET`] in tests; zero wraps one line off screen per frame.
+    static TEST_WRAP_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// How many rows [`TextElement::layout_ranges_corners`] went over.
+    static WALKED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many lines [`InputState::wrap_for_frame`] went over to find those on screen.
+    static WALKED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn wrap_budget() -> Duration {
+    #[cfg(test)]
+    if let Some(budget) = TEST_WRAP_BUDGET.with(|budget| budget.get()) {
+        return budget;
+    }
+    WRAP_BUDGET
+}
+
+/// The text at the top of the viewport, to keep it there while rows above change.
+#[derive(Clone, Copy, Debug)]
+struct ScrollAnchor {
+    /// Buffer line and byte offset where the first visible row starts.
+    line: usize,
+    offset: usize,
+    /// How far the viewport is scrolled past the top of that row.
+    past_row_top: f64,
+}
+
 impl<M: InputModeKind> InputBaseState<M> {
+    /// The text at the top of the viewport, or `None` while an explicit scroll waits to be
+    /// applied: that scroll decides where the viewport goes.
+    fn scroll_anchor(&self, line_height: Pixels) -> Option<ScrollAnchor> {
+        if self.deferred_scroll_offset.is_some() || self.deferred_scroll_y_f64.is_some() {
+            return None;
+        }
+        let row_count = self.display_map.display_row_count();
+        if row_count == 0 {
+            return None;
+        }
+        let line_height = f64::from(f32::from(line_height));
+        let scroll_top = (-self.effective_scroll_y_f64()).max(0.);
+        let row = ((scroll_top / line_height).floor() as usize).min(row_count - 1);
+        let point = self
+            .display_map
+            .display_pos_to_buffer_pos(crate::input::DisplayPoint::new(row, 0));
+        Some(ScrollAnchor {
+            line: point.line,
+            offset: self.text.line_start_offset(point.line) + point.col,
+            past_row_top: scroll_top - row as f64 * line_height,
+        })
+    }
+
+    /// Scroll so that `anchor`'s text is at the top of the viewport again.
+    fn restore_scroll_anchor(&mut self, anchor: ScrollAnchor, line_height: Pixels) {
+        let line_height = f64::from(f32::from(line_height));
+        let row = self.display_map.offset_to_display_row(anchor.offset, false);
+        let y = -(row as f64 * line_height + anchor.past_row_top);
+        let delta = y - self.effective_scroll_y_f64();
+        if delta.abs() <= f64::EPSILON {
+            return;
+        }
+        let handle_y = px(y as f32);
+        self.scroll_y_f64 = y;
+        self.last_synced_handle_y.set(handle_y);
+        let x = self.scroll_handle.offset().x;
+        self.scroll_handle.set_offset(point(x, handle_y));
+        // The text didn't move, so a resize that owned the scroll still owns it.
+        if let Some(geometry) = self.prepaint_caret_geometry.as_mut() {
+            geometry.scroll_y_f64 += delta;
+        }
+    }
+
+    /// Wrap the text at `wrap_width` for this frame. The lines on screen are wrapped at once,
+    /// the others while what they left of [`WRAP_BUDGET`] lasts: first a screen below and
+    /// above, then the rest.
+    /// Lines not wrapped yet keep their old rows, and the text at the top of the viewport
+    /// stays there while rows above it change.
+    ///
+    /// An auto grow field wraps every line at once: its height depends on their rows.
+    fn wrap_for_frame(
+        &mut self,
+        wrap_width: Option<Pixels>,
+        width_changed: bool,
+        line_height: Pixels,
+        viewport_height: Pixels,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.mode.is_auto_grow() || self.is_single_line() {
+            if width_changed {
+                self.display_map.on_layout_changed(wrap_width, cx);
+            }
+            return;
+        }
+        if !width_changed && !self.display_map.has_stale_lines() {
+            return;
+        }
+
+        // The budget counts the lines on screen too, so that a frame's wrapping stays near it.
+        let deadline = Instant::now() + wrap_budget();
+        // The scroll offset was set for the last frame's line height, which a new font size
+        // changes: find the anchor with that height, then scale how far it is into its row.
+        // A font size of 0 leaves no height to scale from.
+        let last_line_height = self
+            .last_layout
+            .as_ref()
+            .map(|layout| layout.line_height)
+            .filter(|&height| height > px(0.))
+            .unwrap_or(line_height);
+        let anchor = self
+            .scroll_anchor(last_line_height)
+            .map(|anchor| ScrollAnchor {
+                past_row_top: anchor.past_row_top * f64::from(line_height / last_line_height),
+                ..anchor
+            });
+        if width_changed {
+            self.display_map.begin_wrap_width(wrap_width, cx);
+        }
+        if self.display_map.has_stale_lines() {
+            let line_count = self.display_map.buffer_line_count();
+            let first = anchor.map_or(0, |anchor| anchor.line);
+            // The anchor's line may start above the viewport.
+            let rows_above = anchor.map_or(0, |anchor| {
+                self.display_map
+                    .offset_to_display_row(anchor.offset, false)
+                    .saturating_sub(self.display_map.buffer_line_to_display_row(anchor.line))
+            });
+            // Rows without a height would fit in any number.
+            let screen_rows = if line_height > px(0.) {
+                viewport_visible_lines(viewport_height, line_height) + 1
+            } else {
+                1
+            };
+            let mut rows = 0;
+            let mut end = first;
+            while end < line_count && rows < rows_above + screen_rows {
+                #[cfg(test)]
+                WALKED_LINES.with(|walked| walked.set(walked.get() + 1));
+                self.display_map.wrap_stale_lines(end..end + 1, None, cx);
+                rows += self.display_map.visible_wrap_row_count_for_buffer_line(end);
+                // Lines hidden by a fold aren't on screen: they wait like the others.
+                end = self.display_map.next_visible_line(end);
+            }
+
+            let margin = (end - first).max(1);
+            for lines in [
+                end..(end + margin).min(line_count),
+                first.saturating_sub(margin)..first,
+                first..line_count,
+                0..first,
+            ] {
+                // A range cut short by the deadline ends the frame's wrapping; a range done
+                // gives way to the next. Every frame wraps a line at least.
+                let end = lines.end;
+                if self.display_map.wrap_stale_lines(lines, Some(deadline), cx) < end {
+                    break;
+                }
+            }
+            if self.display_map.has_stale_lines() {
+                window.request_animation_frame();
+            }
+        }
+        if let Some(anchor) = anchor {
+            self.restore_scroll_anchor(anchor, line_height);
+        }
+    }
+
     /// Give soft wrap the ranges that decorations draw in another weight or style than the
     /// font, so that a bold run wraps where it is drawn instead of running past the edge.
     /// Worked out again only when the text or the decorations changed.
@@ -1047,7 +1182,7 @@ use super::MASK_CHAR;
 /// The masked string consists of `MASK_CHAR` repeated once per character in the original text.
 /// Since `MASK_CHAR` may be multi-byte in UTF-8, the byte offset in the masked string is
 /// `char_index * MASK_CHAR.len_utf8()`.
-fn masked_display_offset(text: &Rope, original_offset: usize) -> usize {
+pub(super) fn masked_display_offset(text: &Rope, original_offset: usize) -> usize {
     text.offset_to_char_index(original_offset) * MASK_CHAR.len_utf8()
 }
 
@@ -1596,22 +1731,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
             let affinity = is_active && state.cursor_line_end_affinity;
             let cursor_pos = caret_for(cursor_row, cursor, affinity);
-            // A caret on a right-to-left paragraph rests against the right edge, like a
-            // right-aligned input.
-            let cursor_rtl = visible_buffer_lines
-                .iter()
-                .position(|&bl| bl == cursor_row)
-                .is_some_and(|vi| lines[vi].is_rtl());
 
             if is_active {
                 current_row = Some(cursor_row);
 
                 let selection_changed = state.last_selected_range != Some(*selection);
+                // A mask change clears the last selection to ask for the caret, whatever is
+                // selected.
+                let mask_changed =
+                    state.last_layout.is_some() && state.last_selected_range.is_none();
                 let auto_scrolling = state.auto_scroll.is_active();
-                if (selection_changed || reveal_on_resize) && !is_selected_all {
+                if (selection_changed || reveal_on_resize) && (!is_selected_all || mask_changed) {
                     if selection_changed {
                         let safety_margin = match last_layout.text_align {
-                            _ if cursor_rtl => px(0.),
                             TextAlign::Left => RIGHT_MARGIN,
                             TextAlign::Right => px(0.),
                             TextAlign::Center => CURSOR_WIDTH,
@@ -1656,7 +1788,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     size(CURSOR_WIDTH, cursor_height),
                 ),
                 is_active,
-                rtl: cursor_rtl,
             });
         }
 
@@ -1671,9 +1802,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         );
         for info in &mut cursor_infos {
             info.bounds.origin.x += scroll_offset.x;
-            // Right-aligned text, and a caret on a right-to-left paragraph,
-            // keeps the caret inside the viewport edge.
-            if last_layout.text_align == TextAlign::Right || info.rtl {
+            if last_layout.text_align == TextAlign::Right {
                 info.bounds.origin.x = info.bounds.origin.x.min(bounds.right() - CURSOR_WIDTH);
             }
         }
@@ -1688,48 +1817,60 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         )
     }
 
-    /// Layout the match range to filled Paths: one outline per run of stacked rows, and one
-    /// per piece for a row that a direction change splits into several.
+    /// Layout the match range to a Path.
     pub(crate) fn layout_match_range(
         range: Range<usize>,
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
-    ) -> Vec<Path> {
-        let Some(corners) = Self::layout_range_corners(&range, last_layout) else {
-            return Vec::new();
-        };
+    ) -> Option<Path> {
+        let corners = Self::layout_range_corners(&range, last_layout)?;
+        Self::fill_path(&corners, last_layout, bounds)
+    }
+
+    /// The filled shape around the `corners` of the rows of a range.
+    fn fill_path(
+        corners: &[Corners<Point<Pixels>>],
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+    ) -> Option<Path> {
+        let points = frame_outline_points(corners);
         let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
-        split_frame_chains(corners)
-            .into_iter()
-            .filter_map(|chain| {
-                let points = frame_outline_points(&chain);
-                let mut builder = gpui::PathBuilder::fill();
-                builder.move_to(origin + *points.first()?);
-                for point in points.iter().skip(1) {
-                    builder.line_to(origin + *point);
-                }
-                builder.close();
-                builder.build().ok()
-            })
-            .collect()
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(origin + *points.first()?);
+        for point in points.iter().skip(1) {
+            builder.line_to(origin + *point);
+        }
+        builder.close();
+        builder.build().ok()
     }
 
     /// Project a buffer range through the visible (non-folded) shaped lines.
     /// Half-open intersections give soft-wrap ends their trailing affinity and
     /// prevent ranges on later lines from painting an earlier line's first glyph.
-    pub(super) fn layout_range_corners(
+    fn layout_range_corners(
         range: &Range<usize>,
         last_layout: &LastLayout,
     ) -> Option<Vec<Corners<Point<Pixels>>>> {
-        let range = range.start.max(last_layout.visible_range_offset.start)
-            ..range.end.min(last_layout.visible_range_offset.end);
-        if range.is_empty() {
-            return None;
-        }
+        let ranges = std::slice::from_ref(range);
+        let corners = Self::layout_ranges_corners(ranges, last_layout, |row, range| {
+            (row.x_for_index(range.start), row.x_for_index(range.end))
+        });
+        corners.into_iter().next().filter(|rows| !rows.is_empty())
+    }
 
+    /// The corners of each of the sorted, disjoint `ranges`, in one walk over the rows.
+    /// `edges` finds the left and right of a part of a row.
+    fn layout_ranges_corners(
+        ranges: &[Range<usize>],
+        last_layout: &LastLayout,
+        edges: impl Fn(&InputLine, Range<usize>) -> (Pixels, Pixels),
+    ) -> Vec<Vec<Corners<Point<Pixels>>>> {
+        let visible = &last_layout.visible_range_offset;
+        let mut corners = vec![Vec::new(); ranges.len()];
+        // The first range that does not end above the row.
+        let mut next = ranges.partition_point(|range| range.end <= visible.start);
         let mut y = last_layout.visible_top;
-        let mut corners = Vec::new();
-        for (ix, (&line_offset, line)) in last_layout
+        'lines: for (ix, (&line_offset, line)) in last_layout
             .visible_line_byte_offsets
             .iter()
             .zip(last_layout.lines.iter())
@@ -1737,63 +1878,107 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         {
             let (spacer_above, spacer_below) = last_layout.spacers(ix);
             y += spacer_above;
-            let line_top = y;
-            let mut offset = line_offset + line.first_offset();
+            let mut offset = line_offset;
             for (row, shaped) in line.wrapped_lines.iter().enumerate() {
+                if next == ranges.len() {
+                    break 'lines;
+                }
+                #[cfg(test)]
+                WALKED_ROWS.with(|count| count.set(count.get() + 1));
+
                 let end = offset + shaped.len;
-                let start_ix = range.start.max(offset);
-                let end_ix = range.end.min(end);
-                let is_last = line.ends_line(row);
-                let y = line_top + line.row_top(row, last_layout.line_height);
-                // A selected newline has a one-space cell, including empty lines.
-                // A wrap boundary is not a newline and must not get such a cell.
-                let newline = is_last && range.start <= end && range.end > end;
-                if start_ix < end_ix || newline {
-                    let row_x = line.row_x(row, last_layout.content_width);
-                    let spans: Vec<(Pixels, Pixels)> = if shaped.is_bidi() {
-                        // A logical range can cover several visual pieces when it crosses a
-                        // direction change; the newline cell sits past the logical end of the
-                        // paragraph: left of an RTL row, right of any other.
-                        let mut spans = if start_ix < end_ix {
-                            shaped.range_rects(start_ix - offset..end_ix - offset)
-                        } else {
-                            Vec::new()
-                        };
-                        if newline {
-                            let cell = last_layout.space_width;
-                            spans.push(if line.is_rtl() {
-                                (px(0.) - cell, px(0.))
-                            } else {
-                                (shaped.width, shaped.width + cell)
-                            });
-                        }
-                        merge_touching_spans(spans)
-                    } else {
-                        let left = shaped.x_for_index(start_ix.min(end) - offset);
-                        let right = if newline {
-                            shaped.width + last_layout.space_width
-                        } else {
-                            shaped.x_for_index(end_ix - offset)
-                        };
-                        vec![(left, right)]
-                    };
-                    for (left, right) in spans {
+                let is_last = row + 1 == line.wrapped_lines.len();
+                while let Some(range) = ranges.get(next).filter(|range| range.start <= end) {
+                    let range = range.start.max(visible.start)..range.end.min(visible.end);
+                    let start_ix = range.start.max(offset);
+                    let end_ix = range.end.min(end);
+                    // A selected newline has a one-space cell, including empty lines.
+                    // A wrap boundary is not a newline and must not get such a cell.
+                    let newline = is_last && range.start <= end && range.end > end;
+                    if start_ix < end_ix || newline {
+                        let row_x = line.row_x(row, last_layout.content_width);
+                        let (left, right) = edges(shaped, start_ix - offset..end_ix - offset);
                         let left = row_x + left;
-                        let right = row_x + right;
-                        corners.push(Corners {
+                        let right = row_x
+                            + if newline {
+                                shaped.width + last_layout.space_width
+                            } else {
+                                right
+                            };
+                        corners[next].push(Corners {
                             top_left: point(left, y),
                             top_right: point(right, y),
                             bottom_left: point(left, y + last_layout.line_height),
                             bottom_right: point(right, y + last_layout.line_height),
                         });
                     }
+                    if range.end > end {
+                        break;
+                    }
+                    next += 1;
                 }
                 offset = end;
+                y += last_layout.line_height;
             }
-            // Rows a long line leaves out still take their height (Quill patch).
-            y = line_top + line.size(last_layout.line_height).height + spacer_below;
+            if let Some((ghost_row, ghost_height)) = last_layout.ghost_lines
+                && last_layout.visible_buffer_lines.get(ix) == Some(&ghost_row)
+            {
+                y += ghost_height;
+            }
+            y += spacer_below;
         }
-        (!corners.is_empty()).then_some(corners)
+        corners
+    }
+
+    /// The buffer spans that have glyphs inside `content_mask`, in text order.
+    ///
+    /// A long line is one visible line, but most of it can be out of view.
+    fn spans_in_view(
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        content_mask: Bounds<Pixels>,
+    ) -> Vec<Range<usize>> {
+        // Wider by more than a character, so that one cut by an edge counts.
+        let origin_x = bounds.left() + last_layout.text_origin_x;
+        let left = content_mask.left() - origin_x - last_layout.line_height;
+        let right = content_mask.right() - origin_x + last_layout.line_height;
+        let mut spans = Vec::new();
+        for (&line_offset, line) in last_layout
+            .visible_line_byte_offsets
+            .iter()
+            .zip(last_layout.lines.iter())
+        {
+            let mut offset = line_offset;
+            for (ix, row) in line.wrapped_lines.iter().enumerate() {
+                let x = line.row_x(ix, last_layout.content_width);
+                let ranges = row.shaped_ranges_within(left - x..right - x).into_iter();
+                spans.extend(ranges.map(|range| offset + range.start..offset + range.end));
+                offset += row.len;
+            }
+        }
+        spans
+    }
+
+    /// The corners and the color of the document highlights in view.
+    fn layout_document_highlights(
+        state: &InputBaseState<M>,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        content_mask: Bounds<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<(Vec<Corners<Point<Pixels>>>, Hsla)> {
+        let spans = || Self::spans_in_view(last_layout, bounds, content_mask);
+        let (ranges, colors): (Vec<_>, Vec<_>) =
+            M::document_highlight_fills(state, spans, window, cx)
+                .into_iter()
+                .unzip();
+        // An inlay hint beside a name is not a part of it.
+        Self::layout_ranges_corners(&ranges, last_layout, InputLine::x_range_for_chars)
+            .into_iter()
+            .zip(colors)
+            .filter(|(corners, _)| !corners.is_empty())
+            .collect()
     }
 
     fn layout_range_decorations(
@@ -1822,13 +2007,22 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 visible_spans.push(offset..end);
             }
         }
+        // Below the fills of the application, which can stand for more than a name.
+        let highlights =
+            Self::layout_document_highlights(state, last_layout, bounds, content_mask, window, cx);
+        for (corners, color) in highlights {
+            if let Some(path) = Self::fill_path(&corners, last_layout, bounds) {
+                fills.push((path, color));
+            }
+        }
+
         for decoration in state.extras.range_decorations(&visible_spans) {
             match decoration.style() {
                 RangeDecorationStyle::Fill => {
                     let color = decoration
                         .color()
                         .unwrap_or(state.editor_style.foreground.opacity(0.12));
-                    for path in
+                    if let Some(path) =
                         Self::layout_match_range(decoration.range().clone(), last_layout, bounds)
                     {
                         fills.push((path, color));
@@ -1891,12 +2085,72 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .skip(first)
             .take_while(|(_, range)| range.start < visible_range.end)
         {
-            for path in Self::layout_match_range(range.clone(), last_layout, bounds) {
+            if let Some(path) = Self::layout_match_range(range.clone(), last_layout, bounds) {
                 paths.push((path, current_match_ix == index));
             }
         }
 
         paths
+    }
+
+    /// Outline the brackets at the carets and their partners.
+    fn layout_bracket_matches(
+        &self,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        cx: &App,
+    ) -> Vec<PaintQuad> {
+        let state = self.state.read(cx);
+        let mut outlines = Vec::new();
+        let matches = state.bracket_matches();
+        if matches.is_empty() {
+            return outlines;
+        }
+        // Half the text color, so an outline is quieter than the bracket in it.
+        let color = state.editor_style.foreground.opacity(0.5);
+        let origin = bounds.origin + point(last_layout.text_origin_x, px(0.));
+        let line_height = last_layout.line_height;
+        for ((line, &line_offset), (mut y, _)) in last_layout
+            .lines
+            .iter()
+            .zip(&last_layout.visible_line_byte_offsets)
+            .zip(last_layout.row_extents())
+        {
+            // Most lines have no match, and a wrapped one can have many rows.
+            let line_end = line_offset + line.len();
+            let next = matches.partition_point(|range| range.end <= line_offset);
+            if matches.get(next).is_none_or(|it| it.start >= line_end) {
+                continue;
+            }
+            let mut offset = line_offset;
+            for (row, shaped) in line.wrapped_lines.iter().enumerate() {
+                let end = offset + shaped.len;
+                let first = matches.partition_point(|range| range.end <= offset);
+                for range in matches[first..]
+                    .iter()
+                    .take_while(|range| range.start < end)
+                {
+                    let (left, right) = shaped.x_range_for_chars(
+                        range.start.max(offset) - offset..range.end.min(end) - offset,
+                    );
+                    // A wrapped row away from the viewport is not shaped and has no width.
+                    if left < right {
+                        let origin = origin + point(line.row_x(row, last_layout.content_width), y);
+                        outlines.push(outline(
+                            Bounds::new(
+                                origin + point(left, px(0.)),
+                                size(right - left, line_height),
+                            ),
+                            color,
+                            BorderStyle::Solid,
+                        ));
+                    }
+                }
+                offset = end;
+                y += line_height;
+            }
+        }
+        outlines
     }
 
     fn layout_hover_highlight(
@@ -1911,8 +2165,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         };
 
         Self::layout_match_range(symbol_range, last_layout, bounds)
-            .into_iter()
-            .next()
     }
 
     fn layout_document_colors(
@@ -1924,7 +2176,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     ) -> Vec<(Path, Hsla)> {
         let mut paths = vec![];
         for (range, color) in document_colors.iter() {
-            for path in Self::layout_match_range(range.clone(), last_layout, bounds) {
+            if let Some(path) = Self::layout_match_range(range.clone(), last_layout, bounds) {
                 paths.push((path, *color));
             }
         }
@@ -2463,7 +2715,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     });
                 }
 
-                offset_y += line.size(last_layout.line_height).height + spacer_below;
+                offset_y += line.wrapped_lines.len() * last_layout.line_height + spacer_below;
             }
 
             infos
@@ -2594,7 +2846,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let end = line.row_x(rows - 1, last_layout.content_width) + last.width;
                     folded.push((buffer_line, offset_y, rows, end));
                 }
-                offset_y += line.size(line_height).height;
+                offset_y += rows * line_height;
                 if let Some((row, height)) = ghost_rows
                     && row == buffer_line
                 {
@@ -3140,12 +3392,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     fn layout_token_lines(
         state: &InputBaseState<M>,
         last_layout: &LastLayout,
-        wanted_rows: &Range<usize>,
         font_size: Pixels,
         runs: &[TextRun],
         window: &mut Window,
     ) -> Vec<LineLayout> {
-        use crate::input::display_map::{InlineFragment, InputLine};
+        use crate::input::display_map::InlineFragment;
         let spans = state.token_spans();
         let cache = state
             .token_layout_cache
@@ -3156,67 +3407,20 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .visible_buffer_lines
             .iter()
             .map(|&row| {
-                let buffer_line_start = state.text.line_start_offset(row);
-                let line_item = state.display_map.line(row);
-                let part = line_item.filter(|_| !state.is_single_line()).map(|item| {
-                    item.window(
-                        state.display_map.buffer_line_to_display_row(row),
-                        wanted_rows,
-                    )
-                });
-                let part = part.filter(|part| !part.is_whole());
-                let skipped = part.as_ref().map_or(0, |part| part.bytes.start);
-                // Offsets below are relative to the laid-out part of the line.
-                let line_start = buffer_line_start + skipped;
-                let text = laid_out_text(&state.text, row, part.as_ref());
-                let ranges: SmallVec<[Range<usize>; 1]> = if state.is_single_line() {
+                let line_start = state.text.line_start_offset(row);
+                let text: String = state.text.slice_line(row).into();
+                let ranges = if state.is_single_line() {
                     smallvec::smallvec![0..text.len()]
                 } else {
-                    let item = line_item.expect("prepared line");
-                    let rows = part
-                        .as_ref()
-                        .map_or(0..item.lines_len(), |p| p.rows.clone());
-                    item.wrapped_lines
-                        .get(rows)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|r| r.start - skipped..r.end - skipped)
-                        .collect()
+                    state
+                        .display_map
+                        .line(row)
+                        .expect("prepared line")
+                        .wrapped_lines
+                        .clone()
                 };
                 let mut lines: SmallVec<[InputLine; 1]> = SmallVec::new();
-                // Right-to-left content takes the bidi path with the tokens as
-                // inline objects (Quill patch).
-                let paragraph = laid_out_paragraph(&text, &state.text, row, part.as_ref());
-                let paragraph_rtl = paragraph.as_ref().is_some_and(|p| p.is_rtl());
-                let run_offset_of_part = run_offset + skipped;
-                let mut line_has_background = false;
-                let line_tokens: Vec<(Range<usize>, Pixels)> = spans
-                    [spans.partition_point(|s| s.range().end <= line_start)..]
-                    .iter()
-                    .take_while(|s| s.range().start < line_start + text.len())
-                    .map(|span| {
-                        (
-                            span.range().start - line_start..span.range().end - line_start,
-                            cache.widths.get(span.token()).copied().unwrap_or_default(),
-                        )
-                    })
-                    .collect();
                 for range in ranges {
-                    if let Some(paragraph) = &paragraph {
-                        let (row, has_bg) = Self::layout_bidi_token_row(
-                            paragraph,
-                            &text,
-                            range,
-                            &line_tokens,
-                            run_offset_of_part,
-                            runs,
-                            font_size,
-                            window,
-                        );
-                        line_has_background |= has_bg;
-                        lines.push(row);
-                        continue;
-                    }
                     let mut fragments = Vec::new();
                     let mut offset = range.start;
                     let mut x = px(0.);
@@ -3229,12 +3433,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         let local = span.range().start - line_start..span.range().end - line_start;
                         if offset < local.start {
                             let part = offset..local.start;
-                            let part_runs = runs_for_range(runs, run_offset_of_part, &part);
-                            line_has_background |= has_background(&part_runs);
                             let shaped = window.text_system().shape_line(
                                 text[part.clone()].to_owned().into(),
                                 font_size,
-                                &part_runs,
+                                &runs_for_range(runs, run_offset, &part),
                                 None,
                             );
                             let width = shaped.width;
@@ -3243,6 +3445,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                                 x,
                                 width,
                                 text: Some(shaped),
+                                cells: None,
                                 caret_before: false,
                             });
                             x += width;
@@ -3253,6 +3456,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             x,
                             width,
                             text: None,
+                            cells: None,
                             caret_before: false,
                         });
                         x += width;
@@ -3260,12 +3464,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     }
                     if offset < range.end {
                         let part = offset..range.end;
-                        let part_runs = runs_for_range(runs, run_offset_of_part, &part);
-                        line_has_background |= has_background(&part_runs);
                         let shaped = window.text_system().shape_line(
                             text[part.clone()].to_owned().into(),
                             font_size,
-                            &part_runs,
+                            &runs_for_range(runs, run_offset, &part),
                             None,
                         );
                         let width = shaped.width;
@@ -3274,19 +3476,25 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             x,
                             width,
                             text: Some(shaped),
+                            cells: None,
                             caret_before: false,
                         });
                     }
                     lines.push(InputLine::inline(text[range].to_owned().into(), fragments));
                 }
-                let indent = line_item.map_or(0, |line| line.indent) as usize;
-                let wrap_indent = wrapped_indent(indent, &lines, part.as_ref(), font_size, window);
-                run_offset += line_item.map_or(text.len(), |line| line.len()) + 1;
+                let indent = state.display_map.line(row).map_or(0, |line| line.indent);
+                let wrap_indent = if indent > 0 && lines.len() > 1 {
+                    let bytes = text
+                        .char_indices()
+                        .nth(indent as usize)
+                        .map_or(text.len(), |(ix, _)| ix);
+                    lines[0].x_for_index(bytes)
+                } else {
+                    px(0.)
+                };
+                run_offset += text.len() + 1;
                 LineLayout::new()
                     .inline_lines(lines)
-                    .omitting(part.map(|part| part.omitted).unwrap_or_default())
-                    .rtl(paragraph_rtl)
-                    .with_background(line_has_background)
                     .wrap_indent(wrap_indent)
             })
             .collect()
@@ -3349,97 +3557,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         window.request_autoscroll(request.dilate(REVEAL_MARGIN));
     }
 
-    /// [`Self::layout_bidi_row`] for a row holding inline tokens: each visual
-    /// run is cut at its tokens, a token is an object of its measured width
-    /// placed in the run's visual order, and a token is never split between
-    /// runs (it stays with the run its first byte is in). Quill patch.
-    #[allow(clippy::too_many_arguments)]
-    fn layout_bidi_token_row(
-        paragraph: &Paragraph<'_>,
-        line_text: &str,
-        range: Range<usize>,
-        tokens: &[(Range<usize>, Pixels)],
-        run_offset: usize,
-        runs: &[TextRun],
-        font_size: Pixels,
-        window: &mut Window,
-    ) -> (InputLine, bool) {
-        use crate::input::display_map::Fragment;
-        let row_text: SharedString = line_text[range.clone()].to_string().into();
-        let mut fragments = Vec::new();
-        let mut shaped_lines = Vec::new();
-        let mut has_bg = false;
-        let mut x = px(0.);
-        for run in paragraph.visual_runs(range.clone()) {
-            // Logical pieces of the run: text between tokens, and each token
-            // that starts in it (with its width).
-            let mut pieces: Vec<(Range<usize>, Option<Pixels>)> = Vec::new();
-            let mut at = run.range.start;
-            for (token, width) in tokens {
-                if token.end <= at || token.start >= run.range.end {
-                    continue;
-                }
-                if token.start < at {
-                    // Started in an earlier run: its bytes are taken.
-                    at = token.end.min(run.range.end);
-                    continue;
-                }
-                if at < token.start {
-                    pieces.push((at..token.start, None));
-                }
-                pieces.push((token.clone(), Some(*width)));
-                at = token.end.min(run.range.end).max(token.start);
-            }
-            if at < run.range.end {
-                pieces.push((at..run.range.end, None));
-            }
-            if run.rtl {
-                pieces.reverse();
-            }
-            for (piece, token_width) in pieces {
-                let local = piece.start - range.start..piece.end.min(range.end) - range.start;
-                let text = &line_text[piece.start..piece.end.min(range.end)];
-                if let Some(width) = token_width {
-                    let width_f = width.as_f32();
-                    fragments.push(Fragment::atomic(
-                        local,
-                        run.rtl,
-                        x.as_f32(),
-                        width_f,
-                        text.to_owned(),
-                    ));
-                    shaped_lines.push(None);
-                    x += width;
-                    continue;
-                }
-                let piece_runs = runs_for_range(runs, run_offset, &piece);
-                let shaped_text: SharedString = if run.rtl {
-                    mirror_neutral_run(text).unwrap_or_else(|| text.to_string())
-                } else {
-                    text.to_string()
-                }
-                .into();
-                let piece_runs =
-                    align_runs_to_char_boundaries(&shaped_text, &piece_runs).unwrap_or(piece_runs);
-                let shaped =
-                    window
-                        .text_system()
-                        .shape_line(shaped_text, font_size, &piece_runs, None);
-                has_bg |= has_background(&piece_runs);
-                let fragment =
-                    fragment_from_shaped(&shaped, local, run.rtl, x, text, window.text_system());
-                x += px(fragment.width);
-                fragments.push(fragment);
-                shaped_lines.push(Some(shaped));
-            }
-        }
-        let geometry = BidiLine::new(row_text.len(), fragments);
-        (
-            InputLine::bidi_with_objects(row_text, geometry, shaped_lines),
-            has_bg,
-        )
-    }
-
     fn prepaint_tokens(
         &self,
         layout: &LastLayout,
@@ -3477,10 +3594,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let spans = state.token_spans();
             let first = spans.partition_point(|s| s.range().end <= start);
             for span in spans[first..].iter().take_while(|s| s.range().start < end) {
-                // The token's own box: in a right-to-left run its start is
-                // its right edge (Quill patch).
-                if let Some(position) = layout.lines[ix]
-                    .object_position(span.range().start - start..span.range().end - start, layout)
+                if let Some(position) =
+                    layout.lines[ix].position_for_index(span.range().start - start, layout, false)
                 {
                     placements.push((
                         state.token_context(span, layout.line_height, width),
@@ -3530,23 +3645,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         state: &InputBaseState<M>,
         display_text: &Rope,
         last_layout: &LastLayout,
-        wanted_rows: &Range<usize>,
+        shaped_display_rows: Range<usize>,
+        text_window: Option<&Range<Pixels>>,
         font_size: Pixels,
         runs: &[TextRun],
         bg_segments: &[(Range<usize>, Hsla)],
         whitespace_indicators: Option<WhitespaceIndicators>,
         window: &mut Window,
+        cx: &App,
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
         if state.tokens_visible() {
-            return Self::layout_token_lines(
-                state,
-                last_layout,
-                wanted_rows,
-                font_size,
-                runs,
-                window,
-            );
+            return Self::layout_token_lines(state, last_layout, font_size, runs, window);
         }
 
         let tab_stop = tab_stop_width(
@@ -3557,38 +3667,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         );
 
         if is_single_line {
-            // QUILL: a one-line field holding right-to-left text takes the same bidi layout
-            // as a paragraph of the multi-line input, so its caret, selection and arrows
-            // follow the glyphs and a right-to-left value is right-aligned (Telegram
-            // Desktop's single-line `InputField` is a `QTextEdit` and does the same).
-            if state.text.len() > 0 {
-                let line_text = display_text.to_string();
-                if let Some(paragraph) = Paragraph::analyze(&line_text) {
-                    let (row, has_bg) = Self::layout_bidi_row(
-                        &paragraph,
-                        &line_text,
-                        0..line_text.len(),
-                        0,
-                        runs,
-                        bg_segments,
-                        0,
-                        font_size,
-                        window,
-                    );
-                    let line_layout = LineLayout::new()
-                        .inline_lines(smallvec::smallvec![row])
-                        .rtl(paragraph.is_rtl())
-                        .with_background(has_bg)
-                        .with_whitespaces(whitespace_indicators);
-                    return vec![line_layout];
-                }
-            }
             let text: SharedString = display_text.to_string().into();
             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
-            let mut shaped_line = window
-                .text_system()
-                .shape_line(text, font_size, line_runs, None);
+            // A mask's placeholder is the pattern to fill in, so it is not shortened.
+            let mut shaped_line = if state.text.len() == 0
+                && state.mask_pattern.placeholder().as_deref() != Some(text.as_ref())
+            {
+                shape_placeholder_line(text, last_layout.text_width, font_size, line_runs, window)
+            } else {
+                window
+                    .text_system()
+                    .shape_line(text, font_size, line_runs, None)
+            };
             expand_tabs(&mut shaped_line, tab_stop);
 
             let line_layout = LineLayout::new()
@@ -3605,11 +3696,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let mut line_has_background = false;
 
             for (line, line_runs) in placeholder_line_runs(&placeholder_text, runs) {
-                let shaped_line = window.text_system().shape_line(
+                let shaped_line = shape_placeholder_line(
                     line.to_string().into(),
+                    last_layout.text_width,
                     font_size,
                     &line_runs,
-                    None,
+                    window,
                 );
                 line_has_background |= has_background(&line_runs);
                 placeholder_lines.push(shaped_line);
@@ -3623,7 +3715,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return vec![line_layout];
         }
 
-        use crate::input::display_map::{InlineFragment, InputLine};
+        use crate::input::display_map::InlineFragment;
 
         let mut lines = Vec::with_capacity(last_layout.visible_buffer_lines.len());
         // run_offset tracks position in the runs vec coordinate space (only visible line bytes).
@@ -3631,101 +3723,104 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         // only cover visible (non-folded) lines.
         let mut run_offset = 0;
         let run_index = RunIndex::new(runs);
-        let inlays = M::inlay_hints(state);
+        let (inlays, color_provider) = M::inlay_hints(state);
         let inlay_style = window.text_style();
-        let inlay_color = if state.disabled {
-            state.editor_style.muted_foreground.opacity(0.5)
-        } else {
-            state.editor_style.muted_foreground
-        };
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
+            // Shape only the visible window of a long monospace line. Lines carrying inlay
+            // hints take the regular path, which places the hints between fragments.
+            let has_inlays = !inlays.is_empty() && {
+                let start = display_text.line_start_offset(buffer_line);
+                let end = start
+                    + state
+                        .display_map
+                        .line(buffer_line)
+                        .map_or(0, |line| line.len());
+                let ix = inlays.partition_point(|inlay| inlay.offset < start);
+                inlays.get(ix).is_some_and(|inlay| inlay.offset <= end)
+            };
+            if let Some(visible) = text_window
+                && !has_inlays
+                && let Some(line) = Self::layout_windowed_line(
+                    state,
+                    display_text,
+                    last_layout,
+                    WindowedLine {
+                        visible_index: vi,
+                        buffer_line,
+                        visible,
+                        run_offset,
+                    },
+                    &run_index,
+                    font_size,
+                    bg_segments,
+                    whitespace_indicators.clone(),
+                    window,
+                )
+            {
+                // +1 for the `\n`
+                run_offset += line.len() + 1;
+                lines.push(line);
+                continue;
+            }
+            let line_text: String = display_text.slice_line(buffer_line).into();
             let line_item = state
                 .display_map
                 .line(buffer_line)
                 .expect("line should exists in wrapper");
-            let part = line_item.window(
-                state.display_map.buffer_line_to_display_row(buffer_line),
-                wanted_rows,
-            );
-            let part = (!part.is_whole()).then_some(part);
-            let skipped = part.as_ref().map_or(0, |part| part.bytes.start);
-            let rows = part
-                .as_ref()
-                .map_or(0..line_item.lines_len(), |p| p.rows.clone());
-            let line_text = laid_out_text(display_text, buffer_line, part.as_ref());
-            // Offsets below are relative to the laid-out part of the line.
-            let part_run_offset = run_offset + skipped;
-            let part_byte_offset = last_layout.visible_line_byte_offsets[vi] + skipped;
+
+            debug_assert_eq!(line_item.len(), line_text.len());
 
             let mut wrapped_lines: SmallVec<[InputLine; 1]> = SmallVec::with_capacity(1);
             let mut line_has_background = false;
-            // Right-to-left content: the paragraph is analysed once and each wrapped row is
-            // shaped run by run in visual order (see `display_map::bidi`).
-            let paragraph =
-                laid_out_paragraph(&line_text, display_text, buffer_line, part.as_ref());
-            let paragraph_rtl = paragraph.as_ref().is_some_and(|p| p.is_rtl());
-            let shape =
-                |range: &Range<usize>, line_has_background: &mut bool, window: &mut Window| {
-                    let line_runs = run_index.runs_for_range(part_run_offset, range);
-                    let line_runs = if bg_segments.is_empty() {
-                        line_runs
-                    } else {
-                        split_runs_by_bg_segments(
-                            part_byte_offset + range.start,
-                            &line_runs,
-                            bg_segments,
-                        )
-                    };
-
-                    let sub_line: SharedString = line_text[range.clone()].to_string().into();
-                    let line_runs =
-                        align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
-                    let mut shaped_line = window
-                        .text_system()
-                        .shape_line(sub_line, font_size, &line_runs, None);
-                    expand_tabs(&mut shaped_line, tab_stop);
-
-                    *line_has_background |= has_background(&line_runs);
-                    shaped_line
-                };
-            let part_line_start = display_text.line_start_offset(buffer_line) + skipped;
-            let part_rows = line_item
-                .wrapped_lines
-                .get(rows.clone())
-                .unwrap_or_default();
-
-            for (row_offset, raw_range) in part_rows.iter().enumerate() {
-                let range = raw_range.start - skipped..raw_range.end - skipped;
-                if let Some(paragraph) = &paragraph {
-                    let (row, has_bg) = Self::layout_bidi_row(
-                        paragraph,
-                        &line_text,
-                        range,
-                        part_run_offset,
-                        runs,
+            // One logical line can wrap into far more rows than the viewport shows. Rows away
+            // from it keep their length unshaped, so offsets and row positions stay exact. The
+            // first row is always shaped: continuation rows are indented by its glyphs.
+            let first_display_row = state
+                .display_map
+                .buffer_line_to_display_row_range(buffer_line)
+                .map(|rows| rows.start);
+            let mut shape = |range: &Range<usize>, window: &mut Window| {
+                let line_runs = run_index.runs_for_range(run_offset, range);
+                let line_runs = if bg_segments.is_empty() {
+                    line_runs
+                } else {
+                    split_runs_by_bg_segments(
+                        last_layout.visible_line_byte_offsets[vi] + (range.start),
+                        &line_runs,
                         bg_segments,
-                        part_byte_offset,
-                        font_size,
-                        window,
-                    );
-                    line_has_background |= has_bg;
-                    wrapped_lines.push(row);
+                    )
+                };
+
+                let sub_line: SharedString = line_text[range.clone()].to_string().into();
+                let line_runs =
+                    align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
+                let mut shaped_line = window
+                    .text_system()
+                    .shape_line(sub_line, font_size, &line_runs, None);
+                expand_tabs(&mut shaped_line, tab_stop);
+
+                line_has_background |= has_background(&line_runs);
+                shaped_line
+            };
+            let line_start = display_text.line_start_offset(buffer_line);
+
+            for (row, range) in line_item.wrapped_lines.iter().enumerate() {
+                let near_viewport = row == 0
+                    || first_display_row
+                        .is_none_or(|first| shaped_display_rows.contains(&(first + row)));
+                if !near_viewport {
+                    wrapped_lines.push(InputLine::unshaped(range.len()));
                     continue;
                 }
 
                 // An inlay at a soft wrap boundary starts the next row.
-                let is_last = rows.start + row_offset + 1 == line_item.lines_len();
-                let row_end = part_line_start + range.end + usize::from(is_last);
-                let from =
-                    inlays.partition_point(|inlay| inlay.offset < part_line_start + range.start);
+                let is_last = row + 1 == line_item.wrapped_lines.len();
+                let row_end = line_start + range.end + usize::from(is_last);
+                let from = inlays.partition_point(|inlay| inlay.offset < line_start + range.start);
                 let to = inlays.partition_point(|inlay| inlay.offset < row_end);
                 if from == to {
-                    wrapped_lines.push(InputLine::from(shape(
-                        &range,
-                        &mut line_has_background,
-                        window,
-                    )));
+                    wrapped_lines.push(InputLine::from(shape(range, window)));
                     continue;
                 }
 
@@ -3735,11 +3830,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 // The row's text is cut at each inlay, up to the end of the row.
                 let stops = inlays[from..to]
                     .iter()
-                    .map(|inlay| (inlay.offset - part_line_start, Some(inlay)))
+                    .map(|inlay| (inlay.offset - line_start, Some(inlay)))
                     .chain([(range.end, None)]);
                 for (at, inlay) in stops {
                     if start < at {
-                        let text = shape(&(start..at), &mut line_has_background, window);
+                        let text = shape(&(start..at), window);
                         let width = text.width;
                         fragments.push(InlineFragment {
                             range: start - range.start..at - range.start,
@@ -3747,6 +3842,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             width,
                             text: Some(text),
                             caret_before: false,
+                            cells: None,
                         });
                         x += width;
                         start = at;
@@ -3754,8 +3850,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let Some(inlay) = inlay else {
                         continue;
                     };
+                    let color = color_provider
+                        .as_ref()
+                        .and_then(|provider| provider.inlay_hint_color(&inlay.hint, cx))
+                        .unwrap_or(state.editor_style.muted_foreground);
                     let run = TextRun {
-                        color: inlay_color,
+                        color: if state.disabled {
+                            color.opacity(0.5)
+                        } else {
+                            color
+                        },
                         ..inlay_style.to_run(inlay.label.len())
                     };
                     let label = window.text_system().shape_line(
@@ -3771,96 +3875,130 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         width,
                         text: Some(label),
                         caret_before: inlay.caret_before,
+                        cells: None,
                     });
                     x += width;
                 }
-                let row_text: SharedString = line_text[range].to_string().into();
+                let row_text: SharedString = line_text[range.clone()].to_string().into();
                 wrapped_lines.push(InputLine::inline(row_text, fragments));
             }
 
             // Use the first visual line's indentation width for continuation lines.
-            let wrap_indent = wrapped_indent(
-                line_item.indent as usize,
-                &wrapped_lines,
-                part.as_ref(),
-                font_size,
-                window,
-            );
+            let wrap_indent = if line_item.indent > 0 && wrapped_lines.len() > 1 {
+                let indent_byte_len = line_text
+                    .char_indices()
+                    .nth(line_item.indent as usize)
+                    .map(|(ix, _)| ix)
+                    .unwrap_or(line_text.len());
+                // The indent ends after its last character, before any hint at the next one.
+                let last_char = line_text[..indent_byte_len]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(ix, _)| ix);
+                wrapped_lines[0]
+                    .x_range_for_chars(last_char..indent_byte_len)
+                    .1
+            } else {
+                px(0.)
+            };
 
             let line_layout = LineLayout::new()
                 .inline_lines(wrapped_lines)
-                .omitting(part.map(|part| part.omitted).unwrap_or_default())
-                .rtl(paragraph_rtl)
                 .wrap_indent(wrap_indent)
                 .with_background(line_has_background)
                 .with_whitespaces(whitespace_indicators.clone());
             lines.push(line_layout);
 
             // +1 for the `\n`
-            run_offset += line_item.len() + 1;
+            run_offset += line_text.len() + 1;
         }
 
         lines
     }
 
-    /// Shape one wrapped row of a paragraph that holds right-to-left content: one shaped line
-    /// per single-direction run, placed left to right in visual order. Returns the row and
-    /// whether any of its runs carries a background.
+    /// Lay out a long line whose characters are all one monospace cell by shaping
+    /// only the columns around the visible text x range. Returns `None` (full shaping) for short,
+    /// wrapped, or ineligible lines.
     #[allow(clippy::too_many_arguments)]
-    fn layout_bidi_row(
-        paragraph: &Paragraph<'_>,
-        line_text: &str,
-        range: Range<usize>,
-        run_offset: usize,
-        runs: &[TextRun],
-        bg_segments: &[(Range<usize>, Hsla)],
-        line_byte_offset: usize,
+    fn layout_windowed_line(
+        state: &InputBaseState<M>,
+        display_text: &Rope,
+        last_layout: &LastLayout,
+        line: WindowedLine<'_>,
+        run_index: &RunIndex<'_>,
         font_size: Pixels,
+        bg_segments: &[(Range<usize>, Hsla)],
+        whitespace_indicators: Option<WhitespaceIndicators>,
         window: &mut Window,
-    ) -> (InputLine, bool) {
-        let row_text: SharedString = line_text[range.clone()].to_string().into();
-        let mut fragments = Vec::new();
-        let mut shaped_lines = Vec::new();
-        let mut has_bg = false;
-        let mut x = px(0.);
-
-        for run in paragraph.visual_runs(range.clone()) {
-            let text = &line_text[run.range.clone()];
-            let run_runs = runs_for_range(runs, run_offset, &run.range);
-            let run_runs = if bg_segments.is_empty() {
-                run_runs
-            } else {
-                split_runs_by_bg_segments(
-                    line_byte_offset + run.range.start,
-                    &run_runs,
-                    bg_segments,
-                )
-            };
-            // A run of brackets alone has no right-to-left context for the platform
-            // shaper to mirror them from; mirror them here.
-            let shaped_text: SharedString = if run.rtl {
-                mirror_neutral_run(text).unwrap_or_else(|| text.to_string())
-            } else {
-                text.to_string()
-            }
-            .into();
-            let run_runs =
-                align_runs_to_char_boundaries(&shaped_text, &run_runs).unwrap_or(run_runs);
-            let shaped = window
-                .text_system()
-                .shape_line(shaped_text, font_size, &run_runs, None);
-            has_bg |= has_background(&run_runs);
-
-            let local = run.range.start - range.start..run.range.end - range.start;
-            let fragment =
-                fragment_from_shaped(&shaped, local, run.rtl, x, text, window.text_system());
-            x += px(fragment.width);
-            fragments.push(fragment);
-            shaped_lines.push(shaped);
+    ) -> Option<LineLayout> {
+        let slice = display_text.slice_line(line.buffer_line);
+        if slice.len() < WINDOWED_LINE_MIN_BYTES {
+            return None;
         }
+        let line_item = state.display_map.line(line.buffer_line)?;
+        if line_item.wrapped_lines.len() != 1 {
+            return None;
+        }
+        let cells = state.long_lines.borrow_mut().index(
+            line.buffer_line,
+            slice,
+            state.document_revision,
+            window,
+        )?;
+        let advance = cells.x_for_column(1);
+        let columns = window_columns(line.visible, advance, cells.columns());
+        let range = cells.byte_for_column(columns.start)..cells.byte_for_column(columns.end);
 
-        let geometry = BidiLine::new(row_text.len(), fragments);
-        (InputLine::bidi(row_text, geometry, shaped_lines), has_bg)
+        let line_runs = run_index.runs_for_range(line.run_offset, &range);
+        let line_runs = if bg_segments.is_empty() {
+            line_runs
+        } else {
+            split_runs_by_bg_segments(
+                last_layout.visible_line_byte_offsets[line.visible_index] + range.start,
+                &line_runs,
+                bg_segments,
+            )
+        };
+        let sub_line: SharedString = cells.text()[range.clone()].to_string().into();
+        let line_runs = align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
+        let shaped = window
+            .text_system()
+            .shape_line(sub_line, font_size, &line_runs, None);
+        if !state.long_lines.borrow_mut().check_window(
+            line.buffer_line,
+            &cells,
+            range.clone(),
+            &shaped,
+        ) {
+            return None;
+        }
+        let has_background = has_background(&line_runs);
+        Some(
+            LineLayout::new()
+                .inline_lines(smallvec::smallvec![InputLine::windowed(
+                    cells, range, shaped
+                )])
+                .with_background(has_background)
+                .with_whitespaces(whitespace_indicators),
+        )
+    }
+
+    /// The text x range visible at horizontal scroll offset `scroll_x`, when
+    /// long lines may be shaped one window at a time.
+    fn text_window(
+        state: &InputBaseState<M>,
+        scroll_x: Pixels,
+        text_width: Pixels,
+        window: &Window,
+    ) -> Option<Range<Pixels>> {
+        let eligible = state.is_multi_line()
+            && !state.soft_wrap
+            && !state.masked
+            && !state.tokens_visible()
+            && state.text_align == TextAlign::Left
+            && state.text.len() > 0;
+        (eligible && state.long_lines.borrow_mut().advance(window).is_some())
+            .then(|| -scroll_x..(-scroll_x + text_width.max(px(0.))))
     }
 
     /// First usize is the offset of skipped.
@@ -3875,21 +4013,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let text = &state.text;
         let is_multi_line = state.is_multi_line();
 
-        let (mut highlighter, diagnostics) = match &state.mode {
+        let (highlighter, diagnostics) = match &state.mode {
             LayoutMode::CodeEditor {
                 highlighter,
                 diagnostics,
                 ..
-            } => (highlighter.borrow_mut(), diagnostics),
+            } => (highlighter.borrow(), diagnostics),
             _ => {
-                // Formatting spans first, application decorations over them
-                // (Quill patch, `text_spans.rs`), and the words misspelled.
-                let spans = compose_decorations(
-                    Vec::new(),
-                    state.span_highlights(&visible_byte_range),
-                    visible_byte_range.clone(),
-                )
-                .unwrap_or_default();
+                // The words misspelled, under every decoration the app set.
                 let style = diagnostic_highlight_style(
                     DiagnosticSeverity::Error,
                     &[],
@@ -3901,7 +4032,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 return (!state.masked)
                     .then(|| {
                         compose_decoration_collections(
-                            spans,
+                            Vec::new(),
                             (state.extras.decoration_layers().into_iter())
                                 .chain(std::iter::once(&misspelled[..])),
                             visible_byte_range,
@@ -3910,19 +4041,51 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .flatten();
             }
         };
-        let Some(highlighter) = highlighter.as_mut() else {
-            return (!state.masked)
-                .then(|| {
-                    compose_decoration_collections(
-                        Vec::new(),
-                        state.extras.decoration_layers().into_iter(),
-                        visible_byte_range,
-                    )
-                })
-                .flatten();
+
+        let diagnostic_styles = diagnostic_highlights(
+            diagnostics.range(visible_byte_range.clone()),
+            state.editor_style.diagnostics,
+        );
+
+        // Range semantic tokens, resolved from the LSP provider's cached
+        // result through the active highlight theme so it shares the same
+        // colour vocabulary as the tree-sitter path. Empty Vec when no
+        // provider is set, so composition leaves the syntax styles unchanged.
+        let custom_styles = state.extras.semantic_token_styles(
+            text,
+            &visible_byte_range,
+            state.editor_style.highlight_styles.as_ref(),
+        );
+
+        // hover definition style
+        let hover_style = M::hover_definition_style(state, cx);
+
+        let decoration_layers = if state.masked {
+            Vec::new()
+        } else {
+            state.extras.decoration_layers()
         };
 
-        let mut styles = Vec::with_capacity(visible_buffer_lines.len());
+        let highlighter = highlighter.as_deref();
+        if highlighter.is_none()
+            && diagnostic_styles.is_empty()
+            && custom_styles.is_empty()
+            && hover_style.is_none()
+            && !decoration_layers.iter().any(|layer| {
+                layer.iter().any(|decoration| {
+                    decoration.range.start.max(visible_byte_range.start)
+                        < decoration.range.end.min(visible_byte_range.end)
+                })
+            })
+        {
+            return None;
+        }
+
+        let mut styles = Vec::with_capacity(if highlighter.is_some() {
+            visible_buffer_lines.len()
+        } else {
+            1
+        });
         // Byte ranges of the flushed line groups; the composed styles are
         // clipped to these at the end so the resulting runs cover exactly the
         // visible (non-folded) lines' bytes.
@@ -3939,17 +4102,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 } else {
                     text.line_end_offset(end_line)
                 };
-                let range_styles = if skip {
-                    vec![(byte_start..byte_end, HighlightStyle::default())]
-                } else {
-                    highlighter.styles(
-                        &(byte_start..byte_end),
-                        state.editor_style.highlight_styles.as_ref(),
-                    )
-                };
+                match highlighter {
+                    Some(highlighter) if !skip => {
+                        styles.extend(highlighter.styles(
+                            &(byte_start..byte_end),
+                            state.editor_style.highlight_styles.as_ref(),
+                        ));
+                    }
+                    _ => {
+                        styles.push((byte_start..byte_end, HighlightStyle::default()));
+                    }
+                }
 
                 group_ranges.push(byte_start..byte_end);
-                styles.extend(range_styles);
             };
 
         // Group contiguous visible lines into ranges and call styles() once per range
@@ -3958,8 +4123,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         while let Some(&line) = visible_iter.next() {
             // Check if this line is too long for highlighting
-            let line_len = text.slice_line(line).len();
-            if line_len > MAX_HIGHLIGHT_LINE_LENGTH {
+            if highlighter.is_some() && text.slice_line(line).len() > MAX_HIGHLIGHT_LINE_LENGTH {
                 // Flush any accumulated range first
                 if let Some(start) = range_start.take() {
                     flush_range(start, line - 1, false, &mut styles);
@@ -3985,37 +4149,23 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             flush_range(start_line, line, false, &mut styles);
         }
 
-        let diagnostic_styles = diagnostic_highlights(
-            diagnostics.range(visible_byte_range.clone()),
-            state.editor_style.diagnostics,
-        );
-
-        // Range semantic tokens, resolved from the LSP provider's cached
-        // result through the active highlight theme so it shares the same
-        // colour vocabulary as the tree-sitter path. Empty Vec when no
-        // provider is set, so composition leaves the syntax styles unchanged.
-        let custom_styles = state.extras.semantic_token_styles(
-            text,
-            &visible_byte_range,
-            state.editor_style.highlight_styles.as_ref(),
-        );
-
         // hover definition style
-        if let Some(hover_style) = M::hover_definition_style(self.state.read(cx), cx) {
+        let has_hover_style = hover_style.is_some();
+        if let Some(hover_style) = hover_style {
             styles.push(hover_style);
         }
 
-        // Compose tree-sitter, semantic, application, then diagnostic styles.
-        styles = combine_highlights(styles, custom_styles);
-        if !state.masked {
-            styles = compose_decoration_collections(
-                styles,
-                state.extras.decoration_layers().into_iter(),
-                visible_byte_range,
-            )
-            .unwrap_or_default();
+        // Compose syntax (or default), semantic, application, then diagnostic styles.
+        if highlighter.is_some() || has_hover_style || !custom_styles.is_empty() {
+            styles = combine_highlights(styles, custom_styles);
         }
-        styles = combine_highlights(styles, diagnostic_styles);
+        if !decoration_layers.is_empty() {
+            styles = compose_decoration_collections(styles, decoration_layers, visible_byte_range)
+                .unwrap_or_default();
+        }
+        if !diagnostic_styles.is_empty() {
+            styles = combine_highlights(styles, diagnostic_styles);
+        }
 
         // Some sources reach outside the flushed groups — a diagnostic
         // straddling the viewport edge, or any range inside a folded region —
@@ -4033,109 +4183,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 struct CursorRenderInfo {
     bounds: Bounds<Pixels>,
     is_active: bool,
-    /// The caret sits on a right-to-left paragraph (Quill bidi patch).
-    rtl: bool,
-}
-
-/// The display rows that a scroll offset shows, as far as the last row that is
-/// partly in view. Display rows are uniformly `line_height` tall.
-fn viewport_rows(
-    scroll_top: f64,
-    input_height: Pixels,
-    line_height: Pixels,
-    display_count: usize,
-) -> Range<usize> {
-    let viewport_top = (-scroll_top).max(0.0);
-    let viewport_bottom = viewport_top + f64::from(f32::from(input_height));
-    let line_height = f64::from(f32::from(line_height));
-    let last_row = display_count.saturating_sub(1);
-    let first = ((viewport_top / line_height).floor() as usize).min(last_row);
-    let last = ((viewport_bottom / line_height).ceil() as usize).min(last_row);
-    first..last + 1
-}
-
-/// QUILL: each paragraph's alignment. A right-to-left paragraph rests against the
-/// right edge, whatever the input's own alignment; any other takes the input's.
-fn align_lines(lines: &mut [LineLayout], text_align: TextAlign) {
-    for line in lines {
-        line.align = if line.is_rtl() {
-            TextAlign::Right
-        } else {
-            text_align
-        };
-    }
-}
-
-/// The display rows of a long line to shape: the viewport and as much again on each
-/// side, so a page step or a small scroll lands on rows that are ready. Everything
-/// when the input keeps per-row state in its gutter.
-fn rows_to_lay_out(viewport: &Range<usize>, lays_out_rows: bool) -> Range<usize> {
-    if !lays_out_rows {
-        return 0..usize::MAX;
-    }
-    let margin = viewport.len() + ROW_MARGIN;
-    viewport.start.saturating_sub(margin)..viewport.end.saturating_add(margin)
-}
-
-/// The text of buffer line `row`, or of its laid-out part.
-fn laid_out_text(text: &Rope, row: usize, part: Option<&LineWindow>) -> String {
-    match part {
-        Some(part) => {
-            let start = text.line_start_offset(row);
-            text.slice(start + part.bytes.start..start + part.bytes.end)
-                .to_string()
-        }
-        None => text.slice_line(row).into(),
-    }
-}
-
-/// The bidi analysis of `text`, which is buffer line `row` or its laid-out part. A
-/// part takes its base direction from the start of the line.
-fn laid_out_paragraph<'a>(
-    text: &'a str,
-    rope: &Rope,
-    row: usize,
-    part: Option<&LineWindow>,
-) -> Option<Paragraph<'a>> {
-    if part.is_none() {
-        return Paragraph::analyze(text);
-    }
-    let start = rope.line_start_offset(row);
-    let line = rope.slice(start..rope.line_end_offset(row));
-    Paragraph::analyze_part(text, starts_rtl(line.chars()))
-}
-
-/// The left offset of a continuation row: the width of the `indent` spaces that
-/// start the line, read off its first row when that row was laid out.
-fn wrapped_indent(
-    indent: usize,
-    rows: &[InputLine],
-    part: Option<&LineWindow>,
-    font_size: Pixels,
-    window: &mut Window,
-) -> Pixels {
-    let continues = part.is_some() || rows.len() > 1;
-    if indent == 0 || !continues {
-        return px(0.);
-    }
-    if let Some(first) = rows
-        .first()
-        .filter(|_| part.is_none_or(|p| p.rows.start == 0))
-    {
-        return first.x_for_index(indent);
-    }
-    let run = TextRun {
-        len: indent,
-        font: window.text_style().font(),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(" ".repeat(indent).into(), font_size, &[run], None)
-        .width
 }
 
 pub(super) struct PrepaintState {
@@ -4147,8 +4194,6 @@ pub(super) struct PrepaintState {
     /// Each is the shaped number and the count of soft wrapped rows it spans.
     line_numbers: Option<Vec<(ShapedLine, usize)>>,
     line_number_baseline_offset: Pixels,
-    /// Size of the scrollable area by entire lines.
-    scroll_size: Size<Pixels>,
     /// Caret bounds for every selection, active flagged.
     cursor_infos: Vec<CursorRenderInfo>,
     #[allow(dead_code)]
@@ -4159,6 +4204,7 @@ pub(super) struct PrepaintState {
     selection_paths: Vec<Path>,
     hover_highlight_path: Option<Path>,
     search_match_paths: Vec<(Path, bool)>,
+    bracket_matches: Vec<PaintQuad>,
     document_color_paths: Vec<(Path, Hsla)>,
     range_decoration_fills: Vec<(Path, Hsla)>,
     range_decoration_frames: Vec<(Path, Hsla)>,
@@ -4202,6 +4248,19 @@ fn snap_caret_to_device_pixels(bounds: Bounds<Pixels>, scale_factor: f32) -> Bou
     Bounds::new(point(x, bounds.origin.y), size(width, bounds.size.height))
 }
 
+/// What the first line of an inline completion covers after the caret, in the row at `top`.
+fn ghost_first_line_bounds(
+    first_line: &ShapedLine,
+    caret: Bounds<Pixels>,
+    top: Pixels,
+    line_height: Pixels,
+) -> Bounds<Pixels> {
+    Bounds::new(
+        point(caret.right(), top),
+        size(first_line.width + px(4.), line_height),
+    )
+}
+
 /// A debug function to print points as SVG path.
 #[allow(unused)]
 fn print_points_as_svg_path(
@@ -4232,48 +4291,6 @@ fn print_points_as_svg_path(
             println!("L{},{}", p.x.as_f32() as i32, p.y.as_f32() as i32);
         }
     }
-}
-
-/// Merge `[left, right]` spans that touch or overlap, left to right.
-fn merge_touching_spans(mut spans: Vec<(Pixels, Pixels)>) -> Vec<(Pixels, Pixels)> {
-    spans.sort_by_key(|span| span.0);
-    let mut merged: Vec<(Pixels, Pixels)> = Vec::with_capacity(spans.len());
-    for (left, right) in spans {
-        match merged.last_mut() {
-            Some(last) if left <= last.1 + px(0.01) => last.1 = last.1.max(right),
-            _ => merged.push((left, right)),
-        }
-    }
-    merged
-}
-
-/// Split the row rectangles of a range into chains that [`frame_outline_points`] can outline
-/// as one polygon: consecutive rows holding one rectangle each. A row split into several
-/// rectangles (a range crossing a direction change) outlines each piece on its own.
-fn split_frame_chains(corners: Vec<Corners<Point<Pixels>>>) -> Vec<Vec<Corners<Point<Pixels>>>> {
-    let mut chains: Vec<Vec<Corners<Point<Pixels>>>> = Vec::new();
-    let mut chain: Vec<Corners<Point<Pixels>>> = Vec::new();
-    let mut ix = 0;
-    while ix < corners.len() {
-        let y = corners[ix].top_left.y;
-        let row_end = corners[ix..]
-            .iter()
-            .position(|c| c.top_left.y != y)
-            .map_or(corners.len(), |n| ix + n);
-        if row_end - ix == 1 {
-            chain.push(corners[ix]);
-        } else {
-            if !chain.is_empty() {
-                chains.push(std::mem::take(&mut chain));
-            }
-            chains.extend(corners[ix..row_end].iter().map(|c| vec![*c]));
-        }
-        ix = row_end;
-    }
-    if !chain.is_empty() {
-        chains.push(chain);
-    }
-    chains
 }
 
 fn frame_outline_points(corners: &[Corners<Point<Pixels>>]) -> Vec<Point<Pixels>> {
@@ -4359,11 +4376,21 @@ fn snap_frame_outline(
     )
 }
 
+/// Keep the sides of a frame partly in view inside `content_mask`.
+///
+/// A frame wholly beside it has no points: its two sides would meet at the edge
+/// and paint a line there.
 fn clamp_frame_to_content_mask(
     points: Vec<Point<Pixels>>,
     stroke_width: Pixels,
     content_mask: Bounds<Pixels>,
 ) -> Vec<Point<Pixels>> {
+    if points.iter().all(|p| p.x <= content_mask.left())
+        || points.iter().all(|p| p.x >= content_mask.right())
+    {
+        return Vec::new();
+    }
+
     let half_width = stroke_width / 2.;
     let min_x = content_mask.left() + half_width;
     let max_x = (content_mask.right() - half_width).max(min_x);
@@ -4411,15 +4438,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         let state = self.state.read(cx);
         let line_height = window.line_height();
+        let measure_rows = state.mode.is_auto_grow();
 
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         if state.is_multi_line() {
             style.flex_grow = 1.0;
             style.size.height = relative(1.).into();
-            // At least `rows` tall (auto grow: the content's rows, capped at
-            // `max_rows`); a taller parent still fills it.
-            let rows = state.mode.max_rows().min(state.mode.rows());
+            // The current rows may be for another width, or more than the box
+            // can hold. Only the configured minimum can constrain the height
+            // measured below.
+            let rows = if measure_rows {
+                state.mode.min_rows()
+            } else {
+                state.mode.max_rows().min(state.mode.rows())
+            };
             // Round up to a whole device pixel: taffy snaps lengths to the
             // nearest device pixel, which at fractional scales (e.g. 5/3)
             // would make the box shorter than its rows.
@@ -4430,7 +4463,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             style.size.height = line_height.into();
         };
 
-        if !(state.mode.is_auto_grow() && state.soft_wrap) {
+        if !measure_rows {
             return (window.request_layout(style, [], cx), ());
         }
         // Auto grow: the rows are only known once the text is wrapped at the
@@ -4491,12 +4524,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // to, inside the frame that clips it, and springs back over the next
         // frames. Scrolling and everything measured from it stay exact.
         let mut stretch = self.state.update(cx, |state, cx| {
-            state.display_map.set_font(font, text_size, cx);
+            // This leaves no line waiting in an auto grow field, which took the font in
+            // `request_layout`, nor in a single line, which doesn't wrap.
+            state.display_map.begin_font(font, text_size, cx);
             let tab_size = state.mode.tab_size().tab_size;
             state.display_map.set_tab_size(tab_size, cx);
             state.sync_font_spans(cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
             M::sync_inlay_hint_widths(state, window, cx);
+            state.sync_bracket_matches(window, cx);
+            M::sync_document_highlights(state, window, cx);
             state.release_interrupted_scroll();
             if cx.reduce_motion() {
                 state.overscroll.reset();
@@ -4509,7 +4546,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let state = self.state.read(cx);
         let text = state.text.clone();
         let is_empty = text.len() == 0;
-        let placeholder = self.placeholder.clone();
+        let mut placeholder = self.placeholder.clone();
+        // A single line cannot be shaped with line breaks. Each becomes one space,
+        // as in pasted text.
+        if is_empty && state.is_single_line() && placeholder.contains(['\r', '\n']) {
+            let text = placeholder.replace("\r\n", " ");
+            placeholder = text.replace(['\r', '\n'], " ").into();
+        }
 
         let text_style = window.text_style();
         let disabled = state.disabled;
@@ -4560,14 +4603,22 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             .map(|l| l.wrapping_indent != wrapping_indent)
             .unwrap_or(true);
 
-        if wrap_width_changed || wrapping_indent_changed {
-            self.state.update(cx, |state, cx| {
-                state.display_map.on_layout_changed(wrap_width, cx);
-                state.display_map.set_wrapping_indent(wrapping_indent, cx);
-            });
-        }
-
         let line_height = window.line_height();
+        let viewport_height = bounds.size.height;
+        self.state.update(cx, |state, cx| {
+            state.wrap_for_frame(
+                wrap_width,
+                wrap_width_changed,
+                line_height,
+                viewport_height,
+                window,
+                cx,
+            );
+            if wrapping_indent_changed {
+                state.display_map.set_wrapping_indent(wrapping_indent, cx);
+            }
+        });
+
         let token_elements = self.measure_tokens(
             (text_width - RIGHT_MARGIN).max(px(1.)),
             line_height,
@@ -4578,8 +4629,31 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // Spacers move every row below them, so they are placed once the text
         // is wrapped to this width and before anything is laid out by row.
         self.ask_for_spacers(cx);
-        let (resolved_scroll_y_f64, reveal_on_resize, resize_reveal_owned) =
+        let (mut resolved_scroll_y_f64, mut reveal_on_resize, mut resize_reveal_owned) =
             self.resolve_vertical_scroll_f64(bounds.size, line_height, window, cx);
+        // A scroll can land on lines still waiting to be wrapped: wrap them before they are
+        // drawn. Their new rows can bring more lines into view, or push the caret out of it, so
+        // look again, a few times at most: each pass wraps every waiting line on screen.
+        for _ in 0..4 {
+            let state = self.state.read(cx);
+            let (_, mut lines, ..) = self.calculate_visible_range(
+                &state,
+                line_height,
+                bounds.size.height,
+                resolved_scroll_y_f64,
+            );
+            lines.retain(|&line| state.display_map.has_stale_lines_in(line..line + 1));
+            if lines.is_empty() {
+                break;
+            }
+            self.state.update(cx, |state, cx| {
+                for line in lines {
+                    state.display_map.wrap_stale_lines(line..line + 1, None, cx);
+                }
+            });
+            (resolved_scroll_y_f64, reveal_on_resize, resize_reveal_owned) =
+                self.resolve_vertical_scroll_f64(bounds.size, line_height, window, cx);
+        }
         let state = self.state.read(cx);
 
         let (
@@ -4674,6 +4748,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             cursor_bounds: None,
             text_align: state.text_align,
             content_width: bounds.size.width,
+            masked: state.masked,
         };
 
         let run = TextRun {
@@ -4705,26 +4780,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         let runs = if let (false, Some(highlight_styles)) = (is_empty, highlight_styles) {
             let mut runs = Vec::with_capacity(highlight_styles.len() + 2);
-            // Span fonts a highlight cannot carry (Quill patch).
-            let families = state.span_families(&(visible_start_offset..visible_end_offset));
 
             for (range, style) in &highlight_styles {
-                for (range, family) in split_by_families(range, &families) {
-                    let mut run = text_style.clone().highlight(*style).to_run(range.len());
-                    if let Some(family) = family {
-                        run.font.family = family;
-                    }
-                    if disabled {
-                        run.color = run.color.opacity(0.5);
-                    }
-
-                    runs.extend(split_run_for_ime_underline(
-                        run,
-                        range,
-                        ime_marked_range.clone(),
-                        marked_run.underline,
-                    ));
+                let mut run = text_style.clone().highlight(*style).to_run(range.len());
+                if disabled {
+                    run.color = run.color.opacity(0.5);
                 }
+
+                runs.extend(split_run_for_ime_underline(
+                    run,
+                    range.clone(),
+                    ime_marked_range.clone(),
+                    marked_run.underline,
+                ));
             }
             runs
         } else {
@@ -4745,25 +4813,66 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let whitespace_indicators =
             Self::layout_whitespace_indicators(&state, text_size, &text_style, window, cx);
 
-        let lays_out_rows = !state.is_code_editor() && !state.masked;
-        let wanted_rows = rows_to_lay_out(&visible_display_rows, lays_out_rows);
+        // Rows within a screen of the viewport are shaped, so a short scroll paints shaped rows.
+        let margin = visible_display_rows.len();
+        let shaped_display_rows = visible_display_rows.start.saturating_sub(margin)
+            ..visible_display_rows.end.saturating_add(margin);
+        // Long monospace lines are shaped only around the visible x range.
+        state
+            .long_lines
+            .borrow_mut()
+            .begin_frame(&style.font(), text_size);
+        let text_width = bounds.size.width - line_number_width;
+        let scroll_x = state
+            .deferred_scroll_offset
+            .map_or_else(|| state.scroll_handle.offset().x, |offset| offset.x);
+        let text_window = Self::text_window(&state, scroll_x, text_width, window);
         let mut lines = Self::layout_lines(
             &state,
             &display_text,
             &last_layout,
-            &wanted_rows,
+            shaped_display_rows.clone(),
+            text_window.as_ref(),
             text_size,
             &runs,
             &document_colors,
             whitespace_indicators.clone(),
             window,
+            cx,
         );
-        align_lines(&mut lines, state.text_align);
+        // A text area starts each paragraph at the edge it reads from, the way
+        // a native text view's natural alignment does; a field and a code
+        // editor keep one alignment for the whole.
+        for line in &mut lines {
+            line.is_placeholder = is_empty;
+            if state.is_single_line() || state.is_code_editor() {
+                line.align = state.text_align;
+            } else if is_empty {
+                // Keep the direction of the whole placeholder even when
+                // shortening drops its first strong letter.
+                line.align = if unicode_bidi::get_base_direction_full(placeholder.as_ref())
+                    == unicode_bidi::Direction::Rtl
+                {
+                    TextAlign::Right
+                } else {
+                    TextAlign::Left
+                };
+            } else {
+                line.align = line.start_align();
+            }
+        }
 
         let mut longest_line_width = wrap_width.unwrap_or(px(0.));
-        // 1. Single line
-        // 2. Multi-line with soft wrap disabled.
-        if state.is_single_line() || !state.soft_wrap {
+        // 1. Masked: one line of mask characters, laid out whole.
+        // 2. Single line
+        // 3. Multi-line with soft wrap disabled.
+        if state.masked && state.is_single_line() {
+            longest_line_width = if is_empty {
+                px(0.)
+            } else {
+                lines.first().map_or(px(0.), |line| line.longest_width)
+            };
+        } else if state.is_single_line() || !state.soft_wrap {
             // The longest line by byte length is only a candidate: a shorter
             // line can render wider (wide glyphs, proportional fonts). The
             // visible lines have already been shaped, so keep their widest
@@ -4797,6 +4906,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 .filter(|(cached_key, _)| *cached_key == key);
             longest_line_width = match cached {
                 Some((_, width)) => width.max(widest_laid_out_line),
+                None if text_window.is_some()
+                    && longest_line.len() >= WINDOWED_LINE_MIN_BYTES
+                    && let Some(cells) = state.long_lines.borrow_mut().index(
+                        longest_row,
+                        longest_line,
+                        state.document_revision,
+                        window,
+                    ) =>
+                {
+                    // A cell-indexed line is measured without shaping it.
+                    cells.width().max(widest_laid_out_line)
+                }
                 None => {
                     let longest_line: SharedString = longest_line.to_string().into();
                     let tab_stop =
@@ -4931,8 +5052,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // text, its carets, selections, and gutter contents are displaced.
         bounds.origin.y += px(stretch);
 
-        let unscrolled_bounds = bounds;
-        let (mut cursor_infos, mut cursor_scroll_offset, mut current_row, mut reveal_owned) = self
+        let (cursor_infos, mut cursor_scroll_offset, current_row, resize_reveal_owned) = self
             .layout_cursors(
                 &last_layout,
                 &mut bounds,
@@ -4941,49 +5061,41 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 resize_reveal_owned,
                 cx,
             );
-        // QUILL: a caret far down a long line scrolls this frame to rows that were not
-        // shaped: shape them now, or the frame shows a blank field and a caret at the left
-        // edge.
-        if last_layout.lines.iter().any(LineLayout::is_partial) {
+        cursor_scroll_offset.y = px(final_scroll_y_f64 as f32);
+        // When following the caret scrolled past the shaped window band, lay the lines out
+        // again for the final offset so this frame never paints unshaped text.
+        if let Some(previous) = text_window.as_ref() {
+            let visible =
+                -cursor_scroll_offset.x..(-cursor_scroll_offset.x + text_width.max(px(0.)));
             let state = self.state.read(cx);
-            let viewport = viewport_rows(
-                final_scroll_y_f64,
-                input_bounds.size.height,
-                line_height,
-                state.display_map.display_row_count(),
-            );
-            if viewport.start < wanted_rows.start || viewport.end > wanted_rows.end {
+            let advance = state.long_lines.borrow_mut().advance(window);
+            if let Some(advance) = advance
+                && window_columns(previous, advance, usize::MAX)
+                    != window_columns(&visible, advance, usize::MAX)
+            {
                 let mut lines = Self::layout_lines(
-                    &state,
+                    state,
                     &display_text,
                     &last_layout,
-                    &rows_to_lay_out(&viewport, lays_out_rows),
+                    shaped_display_rows,
+                    Some(&visible),
                     text_size,
                     &runs,
                     &document_colors,
                     whitespace_indicators,
                     window,
-                );
-                align_lines(&mut lines, state.text_align);
-                last_layout.lines = Rc::new(lines);
-                bounds = unscrolled_bounds;
-                (
-                    cursor_infos,
-                    cursor_scroll_offset,
-                    current_row,
-                    reveal_owned,
-                ) = self.layout_cursors(
-                    &last_layout,
-                    &mut bounds,
-                    scroll_size,
-                    reveal_on_resize,
-                    resize_reveal_owned,
                     cx,
                 );
+                for line in &mut lines {
+                    line.align = if state.is_single_line() || state.is_code_editor() {
+                        state.text_align
+                    } else {
+                        line.start_align()
+                    };
+                }
+                last_layout.lines = Rc::new(lines);
             }
         }
-        let resize_reveal_owned = reveal_owned;
-        cursor_scroll_offset.y = px(final_scroll_y_f64 as f32);
         last_layout.ghost_lines = current_row
             .filter(|_| ghost_line_count > 0)
             .map(|row| (row, ghost_lines_height));
@@ -5036,6 +5148,24 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
         let search_match_paths = self.layout_search_matches(&last_layout, &mut bounds, cx);
         let selection_paths = self.layout_selections(&last_layout, &mut bounds, window, cx);
+        let mut bracket_matches = self.layout_bracket_matches(&last_layout, &bounds, cx);
+        // An inline completion covers the text after the caret, and would leave a
+        // piece of an outline that reaches into it.
+        if !bracket_matches.is_empty()
+            && let Some(first_line) = &ghost_first_line
+            && let Some(caret) = last_layout.cursor_bounds
+            && let Some(ix) = current_row
+                .and_then(|row| last_layout.visible_buffer_lines.binary_search(&row).ok())
+            && let Some((top, _)) = last_layout.row_extents().nth(ix)
+        {
+            let covered =
+                ghost_first_line_bounds(first_line, caret, bounds.origin.y + top, line_height);
+            bracket_matches.retain(|outline| {
+                let overlap = covered.intersect(&outline.bounds).size;
+                // Rows that only touch can overlap by a rounding error.
+                overlap.width <= px(0.) || overlap.height < px(1.)
+            });
+        }
         let hover_highlight_path = self.layout_hover_highlight(&last_layout, &mut bounds, cx);
         let document_color_paths =
             self.layout_document_colors(&document_colors, &last_layout, &bounds, cx);
@@ -5224,7 +5354,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             hitbox,
             bounds,
             last_layout,
-            scroll_size,
             line_numbers,
             line_number_baseline_offset,
             cursor_infos,
@@ -5233,6 +5362,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             active_row,
             selection_paths,
             search_match_paths,
+            bracket_matches,
             hover_highlight_path,
             hover_definition_hitbox,
             document_color_paths,
@@ -5260,9 +5390,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window: &mut Window,
         cx: &mut App,
     ) {
-        // QUILL: the caret blinks by the window it is drawn in.
-        self.state
-            .update(cx, |state, cx| state.sync_blink(window, cx));
         let (focus_handle, show_cursor, disabled, editor_style, editor_paddings) = {
             let state = self.state.read(cx);
             (
@@ -5359,17 +5486,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
         }
 
-        // Keep scrollbar offset always be positive，Start from the left position
-        let scroll_offset = if text_align == TextAlign::Right {
-            (prepaint.scroll_size.width - prepaint.bounds.size.width).max(px(0.))
-        } else if text_align == TextAlign::Center {
-            (prepaint.scroll_size.width - prepaint.bounds.size.width)
-                .half()
-                .max(px(0.))
-        } else {
-            px(0.)
-        };
-
+        // Prepaint has already scrolled the bounds. Each row adds its own alignment.
+        let text_x = origin.x + prepaint.last_layout.text_origin_x;
         let gutter_bounds = editor_gutter_bounds(
             input_bounds,
             prepaint.last_layout.line_number_width,
@@ -5377,12 +5495,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             editor_paddings,
             prepaint.last_layout.gutter_side,
         );
-        let text_mask = (prepaint.last_layout.line_number_width > px(0.)).then(|| {
-            ContentMask::rect(editor_text_bounds(
+        let text_mask = (prepaint.last_layout.line_number_width > px(0.)).then(|| ContentMask {
+            bounds: editor_text_bounds(
                 window.content_mask().bounds,
                 gutter_bounds,
                 prepaint.last_layout.gutter_side,
-            ))
+            ),
         });
 
         let cursor_row_y = window.with_content_mask(text_mask, |window| {
@@ -5400,10 +5518,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 .iter()
                 .zip(prepaint.last_layout.row_extents())
             {
-                let p = point(
-                    origin.x + prepaint.last_layout.text_origin_x + scroll_offset,
-                    origin.y + top,
-                );
+                let p = point(text_x, origin.y + top);
 
                 line.paint_background(
                     p,
@@ -5450,6 +5565,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     window.paint_path(path, editor_style.selection);
                 }
 
+                // Over the active line, the selections and the search matches,
+                // so the outline shows on all of them.
+                for outline in prepaint.bracket_matches.drain(..) {
+                    window.paint_quad(outline);
+                }
+
                 // Paint hover highlight
                 if let Some(path) = prepaint.hover_highlight_path.take() {
                     window.paint_path(path, secondary_selection);
@@ -5478,10 +5599,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             {
                 let row = buffer_line;
                 let line_y = origin.y + top;
-                let p = point(
-                    origin.x + prepaint.last_layout.text_origin_x + (scroll_offset),
-                    line_y,
-                );
+                let p = point(text_x, line_y);
 
                 // Paint the actual line
                 line.paint(
@@ -5497,16 +5615,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
                 // After the cursor row, paint ghost lines (which shifts subsequent content down)
                 if has_ghost_lines && Some(row) == prepaint.current_row {
-                    let ghost_x = origin.x + prepaint.last_layout.text_origin_x;
                     let mut ghost_y = line_y + height;
+                    let view = window.content_mask().bounds;
 
                     for ghost_line in ghost_lines {
-                        let ghost_p = point(ghost_x, ghost_y);
+                        let ghost_p = point(text_x, ghost_y);
 
-                        // Paint semi-transparent background for ghost line
+                        // Paint background for ghost line. It is as wide as the view,
+                        // however far the text is scrolled, because a mark that goes from
+                        // the line above to the one below passes behind it.
                         let ghost_bounds = Bounds::new(
-                            ghost_p,
-                            size(prepaint.last_layout.text_width, line_height),
+                            point(view.origin.x, ghost_y),
+                            size(view.size.width, line_height),
                         );
                         window.paint_quad(fill(ghost_bounds, editor_background));
 
@@ -5635,16 +5755,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                         .into_iter()
                         .find(|info| info.is_active);
                     if let (Some(cursor_info), Some(cursor_row_y)) = (active_cursor, cursor_row_y) {
-                        let cursor_bounds = cursor_info.bounds;
-                        let first_line_x = cursor_bounds.origin.x + cursor_bounds.size.width;
-                        let p = point(first_line_x, cursor_row_y);
-
                         // Paint background to cover any existing text
-                        let bg_bounds =
-                            Bounds::new(p, size(first_line.width + px(4.), line_height));
+                        let bg_bounds = ghost_first_line_bounds(
+                            first_line,
+                            cursor_info.bounds,
+                            cursor_row_y,
+                            line_height,
+                        );
                         window.paint_quad(fill(bg_bounds, editor_background));
 
                         // Paint first line completion text
+                        let p = bg_bounds.origin;
                         _ = first_line.paint(p, line_height, text_align, None, window, cx);
                     }
                 }
@@ -5675,6 +5796,34 @@ fn placeholder_line_runs<'a>(
     }
 
     result
+}
+
+/// Shape a line of the placeholder, which ends in an ellipsis when it is wider
+/// than `width`. If only the ellipsis would be left, the line is cut instead.
+fn shape_placeholder_line(
+    line: SharedString,
+    width: Pixels,
+    font_size: Pixels,
+    runs: &[TextRun],
+    window: &Window,
+) -> ShapedLine {
+    let text_system = window.text_system();
+    // The wrapper adds up single characters, which can be wider than the shaped
+    // text (joined Arabic letters), so it is only asked about a line that is too wide.
+    let shaped_line = text_system.shape_line(line.clone(), font_size, runs, None);
+    if line.is_empty() || shaped_line.width.floor() <= width {
+        return shaped_line;
+    }
+
+    let (line, runs) = text_system
+        .line_wrapper(window.text_style().font(), font_size)
+        .truncate_line(line, width, "…", runs, TruncateFrom::End);
+    // The wrapper drops punctuation before the ellipsis, which can be all of a
+    // pattern such as `(___) ___-____`.
+    if line == "…" {
+        return shaped_line;
+    }
+    text_system.shape_line(line, font_size, &runs, None)
 }
 
 /// Get the runs for the given range.
@@ -5714,6 +5863,14 @@ pub(super) fn runs_for_range(
     }
 
     result
+}
+
+/// Where a windowed line sits in the current layout.
+struct WindowedLine<'a> {
+    visible_index: usize,
+    buffer_line: usize,
+    visible: &'a Range<Pixels>,
+    run_offset: usize,
 }
 
 /// Start offsets of `runs`, so a row deep into a long line finds its runs without rescanning
@@ -6001,6 +6158,45 @@ mod tests {
         );
     }
 
+    /// An auto-growing field has the height for a new font in the frame that draws it: no line
+    /// is left for a later one.
+    #[gpui::test]
+    fn auto_grow_textarea_wraps_a_new_font_in_the_same_frame(cx: &mut TestAppContext) {
+        TEST_WRAP_BUDGET.with(|budget| budget.set(Some(Duration::ZERO)));
+        cx.update(crate::init);
+        let text = "some words to wrap in a narrow field\n".repeat(20);
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            FontSizeHarness(
+                cx.new(|cx| {
+                    crate::input::TextareaState::new(window, cx)
+                        .auto_grow(1, 500)
+                        .default_value(text)
+                }),
+                px(12.),
+            )
+        });
+        let field = view.read_with(cx, |view, _| view.0.clone());
+        let mut previous = 0;
+        for font_size in [12., 24., 16.] {
+            view.update(cx, |view, _| view.1 = px(font_size));
+            draw_frame(cx);
+            field.read_with(cx, |field, _| {
+                let rows = field.display_map().wrap_row_count();
+                assert!(!field.display_map.has_stale_lines());
+                assert_ne!(rows, previous);
+                previous = rows;
+                let (height, line) = (
+                    field.text_bounds().unwrap().size.height,
+                    field.line_height().unwrap(),
+                );
+                assert!(
+                    (height - line * rows as f32).abs() < line,
+                    "{font_size} px: {height:?} for {rows} rows of {line:?}"
+                );
+            });
+        }
+    }
+
     struct FirstFrameHarness(Option<Entity<crate::input::TextareaState>>);
 
     impl Render for FirstFrameHarness {
@@ -6142,16 +6338,44 @@ mod tests {
         assert_eq!((f32::from(h) * 5. / 3.).round(), 34.);
     }
 
-    struct ScaledTextareaHarness(Entity<crate::input::TextareaState>);
+    struct ScaledTextareaHarness(Entity<crate::input::TextareaState>, Pixels);
 
     impl Render for ScaledTextareaHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().child(
-                div()
-                    .w(px(240.))
-                    .child(crate::input::Textarea::new(&self.0)),
-            )
+            div().child(div().w(self.1).child(crate::input::Textarea::new(&self.0)))
         }
+    }
+
+    #[gpui::test]
+    fn auto_grow_textarea_shrinks_in_the_first_wider_frame(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.new(|cx| {
+                crate::input::TextareaState::new(window, cx)
+                    .auto_grow(2, 5)
+                    .default_value(
+                        "One two three four five six seven eight nine ten eleven twelve.",
+                    )
+            });
+            ScaledTextareaHarness(field, px(96.))
+        });
+        let field = view.read_with(cx, |view, _| view.0.clone());
+        draw_frame(cx);
+        assert!(field.read_with(cx, |f, _| f.display_map().wrap_row_count() >= 5));
+
+        // Inspect the very first layout at the new width. A second draw
+        // would already have the new row count and hide the stale minimum.
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| view.1 = px(736.));
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let field = field.read(cx);
+            assert!(field.display_map().wrap_row_count() <= 2);
+            assert_eq!(
+                field.text_bounds().unwrap().size.height,
+                field.line_height().unwrap() * 2.
+            );
+        });
     }
 
     fn textarea_layout(
@@ -6164,11 +6388,12 @@ mod tests {
         cx.update(crate::init);
         let text = text.to_string();
         let (view, cx) = cx.add_window_view(move |window, cx| {
-            ScaledTextareaHarness(cx.new(|cx| {
+            let field = cx.new(|cx| {
                 crate::input::TextareaState::new(window, cx)
                     .auto_grow(min_rows, max_rows)
                     .default_value(text)
-            }))
+            });
+            ScaledTextareaHarness(field, px(240.))
         });
         cx.simulate_scale_factor_change(scale);
         let field = view.read_with(cx, |view, _| view.0.clone());
@@ -6620,6 +6845,19 @@ mod tests {
         });
     }
 
+    fn show_inline_completion(editor: &Entity<EditorState>, text: &str, cx: &mut App) {
+        editor.update(cx, |state, cx| {
+            state.extras.inline_completion.item = Some(lsp_types::InlineCompletionItem {
+                insert_text: text.into(),
+                filter_text: None,
+                range: None,
+                command: None,
+                insert_text_format: None,
+            });
+            cx.notify();
+        });
+    }
+
     #[gpui::test]
     fn rows_below_a_multiline_inline_completion_are_bounded_where_painted(cx: &mut TestAppContext) {
         let (editor, window) = decoration_editor(cx, "one\ntwo\nthree\nfour", false);
@@ -6635,16 +6873,7 @@ mod tests {
                 .collect();
             let version = editor.read(cx).display_map().version();
 
-            editor.update(cx, |state, cx| {
-                state.extras.inline_completion.item = Some(lsp_types::InlineCompletionItem {
-                    insert_text: "\nghost\nghost".into(),
-                    filter_text: None,
-                    range: None,
-                    command: None,
-                    insert_text_format: None,
-                });
-                cx.notify();
-            });
+            show_inline_completion(&editor, "\nghost\nghost", cx);
             window.draw(cx).clear(cx);
 
             let (layout, bounds, input_bounds) = {
@@ -6667,6 +6896,17 @@ mod tests {
                 assert_eq!(bounds.size, before[row].size);
             }
 
+            // Selections, search matches and range decorations take these corners.
+            for (row, range) in [(0, 0..3), (1, 4..7), (2, 8..13), (3, 14..18)] {
+                let corners =
+                    TextElement::<EditorMode>::layout_range_corners(&range, &layout).unwrap();
+                assert_eq!(
+                    bounds.origin.y + corners[0].top_left.y,
+                    editor.read(cx).row_bounds(row).unwrap().origin.y,
+                    "row {row}"
+                );
+            }
+
             let decorations = TextElement::new(editor.clone()).layout_line_decorations(
                 input_bounds.origin.x,
                 &bounds,
@@ -6677,6 +6917,166 @@ mod tests {
                 let row_bounds = editor.read(cx).row_bounds(row).unwrap();
                 assert_eq!(row_bounds.origin.y, bounds.origin.y + top);
                 assert_eq!(row_bounds.size.height, height);
+            }
+        });
+    }
+
+    /// An editor with focus in an active window, where brackets are outlined.
+    fn bracket_editor(
+        cx: &mut TestAppContext,
+        text: &str,
+        wrap: bool,
+    ) -> (Entity<EditorState>, VisualTestContext) {
+        let (editor, window) = decoration_editor(cx, text, wrap);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    /// The bounds of the bracket outlines once the carets rest, in document order.
+    fn bracket_outlines(
+        editor: &Entity<EditorState>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<Bounds<Pixels>> {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.executor()
+            .advance_clock(crate::input::bracket_match::SEARCH_DELAY);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let color =
+                gpui::Background::from(editor.read(cx).editor_style.foreground.opacity(0.5));
+            let scale = window.scale_factor();
+            let mut outlines = Vec::new();
+            for quad in window.painted_quads() {
+                let bounds = quad.bounds.map(|value| px(value.0 / scale));
+                if quad.background == color && !outlines.contains(&bounds) {
+                    outlines.push(bounds);
+                }
+            }
+            outlines.sort_by_key(|outline| (outline.top(), outline.left()));
+            outlines
+        })
+    }
+
+    #[gpui::test]
+    fn bracket_outlines_are_on_the_brackets_past_hints_wraps_and_ghost_lines(
+        cx: &mut TestAppContext,
+    ) {
+        let text = format!("f(x,\n{})", "word ".repeat(6));
+        let (editor, mut cx) = bracket_editor(cx, &text, true);
+        editor.update(&mut cx, |state, cx| {
+            state.extras.lsp.inlay_hints.inlays = vec![crate::input::lsp::Inlay {
+                offset: 2,
+                label: "name: ".into(),
+                caret_before: false,
+                hint: lsp_types::InlayHint {
+                    position: lsp_types::Position::new(0, 2),
+                    label: String::from("name: ").into(),
+                    kind: Some(lsp_types::InlayHintKind::PARAMETER),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: None,
+                    padding_right: None,
+                    data: None,
+                },
+            }];
+            state.set_selected_range(1..1, cx);
+        });
+        // Outlines are aligned to device pixels.
+        let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.);
+
+        let before = bracket_outlines(&editor, &mut cx);
+        assert_eq!(before.len(), 2);
+        // The hint after the opening bracket is not part of its outline.
+        assert!(near(before[0].size.width, before[1].size.width));
+        let rows = editor.read_with(&cx, |state, _| [0, 1].map(|row| state.row_bounds(row)));
+        let rows = rows.map(Option::unwrap);
+        assert!(near(before[0].top(), rows[0].top()));
+        assert!(rows[1].size.height > before[1].size.height * 1.5, "wrapped");
+        assert!(near(before[1].bottom(), rows[1].bottom()));
+
+        cx.update(|_, cx| show_inline_completion(&editor, "\nghost", cx));
+        let after = bracket_outlines(&editor, &mut cx);
+        assert_eq!(after.len(), 2);
+        assert!(near(after[0].top(), before[0].top()));
+        let ghost_line = before[1].size.height;
+        assert!(near(after[1].top(), before[1].top() + ghost_line));
+    }
+
+    #[gpui::test]
+    fn a_bracket_under_an_inline_completion_has_no_outline(cx: &mut TestAppContext) {
+        let (editor, mut cx) = bracket_editor(cx, "f()", false);
+        editor.update(&mut cx, |state, cx| state.set_selected_range(2..2, cx));
+        let before = bracket_outlines(&editor, &mut cx);
+        assert_eq!(before.len(), 2);
+
+        cx.update(|_, cx| show_inline_completion(&editor, "value", cx));
+        assert_eq!(bracket_outlines(&editor, &mut cx), before[..1]);
+
+        editor.update(&mut cx, |state, cx| state.clear_inline_completion(cx));
+        assert_eq!(bracket_outlines(&editor, &mut cx), before);
+    }
+
+    #[gpui::test]
+    fn a_folded_bracket_has_no_outline(cx: &mut TestAppContext) {
+        let (editor, mut cx) = bracket_editor(cx, "(\n)\nend", false);
+        let open = bracket_outlines(&editor, &mut cx);
+        assert_eq!(open.len(), 2);
+
+        editor.update(&mut cx, |state, cx| {
+            state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 2)], cx);
+            assert!(state.set_folded(0, true, cx));
+        });
+        assert_eq!(bracket_outlines(&editor, &mut cx), open[..1]);
+    }
+
+    #[gpui::test]
+    fn the_lines_of_an_inline_completion_cover_the_view_when_scrolled(cx: &mut TestAppContext) {
+        let line = "wide ".repeat(40);
+        let (editor, window) = decoration_editor(cx, &format!("{line}\n{line}"), false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_editor_style(crate::input::InputEditorStyle {
+                    background: gpui::red(),
+                    editor_gutter_background: Some(gpui::black()),
+                    ..Default::default()
+                });
+                state.focus(window, cx);
+                state.extras.inline_completion.item = Some(lsp_types::InlineCompletionItem {
+                    insert_text: "\nghost\nghost".into(),
+                    filter_text: None,
+                    range: None,
+                    command: None,
+                    insert_text_format: None,
+                });
+                state.set_scroll_offset(point(px(-40.), px(0.)), cx);
+            });
+            window.draw(cx).clear(cx);
+
+            let state = editor.read(cx);
+            assert_eq!(state.scroll_offset().x, px(-40.));
+            let red = gpui::Background::from(gpui::red());
+            let rows = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background == red)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 2, "one for each line below the caret");
+            for row in rows {
+                // A quad snaps to the nearest pixel, and the mask to the one outside.
+                let mask = row.content_mask.bounds;
+                let pixel = gpui::ScaledPixels::from(1.);
+                assert!(
+                    row.bounds.left() <= mask.left() + pixel
+                        && row.bounds.right() >= mask.right() - pixel,
+                    "{:?} leaves a part of {mask:?}",
+                    row.bounds
+                );
             }
         });
     }
@@ -7881,41 +8281,6 @@ mod tests {
         assert_eq!(outer.offset().y, px(-40.), "outside the textarea it does");
     }
 
-    /// QUILL: the pointer never puts the caret inside a visible character,
-    /// though the font may make two glyphs of it (Quill issue #1705).
-    #[gpui::test]
-    fn the_pointer_lands_between_visible_characters(cx: &mut TestAppContext) {
-        use unicode_segmentation::UnicodeSegmentation as _;
-        cx.update(crate::init);
-        let text = "a\u{1f1e6}\u{1f1f6}e\u{301}\u{1f44b}\u{1f3fd}1\u{fe0f}\u{20e3}b";
-        let boundaries = text
-            .grapheme_indices(true)
-            .map(|(at, _)| at)
-            .chain([text.len()])
-            .collect::<Vec<_>>();
-        let mut textarea = None;
-        let window = cx.open_window(size(px(400.), px(200.)), |window, cx| {
-            let state =
-                cx.new(|cx| crate::input::TextareaState::new(window, cx).default_value(text));
-            textarea = Some(state.clone());
-            PlainNestedTextarea(state, gpui::ScrollHandle::new())
-        });
-        let textarea = textarea.unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.update(|_, cx| {
-            let state = textarea.read(cx);
-            let whole = state.range_to_bounds(&(0..text.len())).unwrap();
-            let y = whole.top() + px(4.);
-            let mut x = whole.left();
-            while x <= whole.right() {
-                let (at, _) = state.index_for_mouse_position(point(x, y));
-                assert!(boundaries.contains(&at), "{at} at {x:?}");
-                x += px(1.);
-            }
-        });
-    }
-
     /// A textarea 100 px down a taller plain scroll area.
     struct PlainNestedTextarea(Entity<crate::input::TextareaState>, gpui::ScrollHandle);
 
@@ -8024,12 +8389,7 @@ mod tests {
                 delta: gpui::ScrollDelta::Lines(point(0., -3.)),
                 ..Default::default()
             });
-            // QUILL: the notch glides (`gpui::WheelGlider`); step its frames.
-            cx.executor().advance_clock(gpui::WHEEL_GLIDE_DURATION);
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
         }
         assert!(
             outer.offset().y < px(0.),
@@ -8165,6 +8525,197 @@ mod tests {
             let last_row = state.row_bounds(79).expect("last line is laid out");
             assert!(state.input_bounds.contains(&last_row.center()));
         });
+    }
+
+    /// Underlines the hints in their own color, so that a test can read the color they are painted
+    /// in. The text of the editor does not take the underline.
+    struct UnderlinedHarness(Entity<EditorState>);
+
+    impl Render for UnderlinedHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().underline().child(Editor::new(&self.0))
+        }
+    }
+
+    /// Two hints that say `42`, after the words of `alpha beta`. The one marked in its `data` has
+    /// a color of its own.
+    struct Values {
+        color: std::cell::Cell<Hsla>,
+        marked: std::cell::Cell<usize>,
+        requests: std::cell::Cell<usize>,
+        /// The columns of the hints it was asked to color.
+        asked_about: std::cell::RefCell<BTreeSet<u32>>,
+    }
+
+    impl Values {
+        fn new(color: Hsla) -> Rc<Self> {
+            Rc::new(Self {
+                color: color.into(),
+                marked: 0.into(),
+                requests: 0.into(),
+                asked_about: Default::default(),
+            })
+        }
+    }
+
+    impl crate::input::InlayHintProvider for Values {
+        fn inlay_hints(
+            &self,
+            text: &Rope,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> gpui::Task<anyhow::Result<Vec<lsp_types::InlayHint>>> {
+            self.requests.set(self.requests.get() + 1);
+            let ends = [text.len() - " beta".len(), text.len()];
+            let hints = ends.into_iter().enumerate().map(|(ix, end)| {
+                let is_marked = self.marked.get() == ix;
+                lsp_types::InlayHint {
+                    position: text.offset_to_position(end),
+                    label: lsp_types::InlayHintLabel::String("42".into()),
+                    kind: None,
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: Some(true),
+                    padding_right: None,
+                    data: Some(is_marked.into()),
+                }
+            });
+            gpui::Task::ready(Ok(hints.collect()))
+        }
+
+        fn inlay_hint_color(&self, hint: &lsp_types::InlayHint, _: &App) -> Option<Hsla> {
+            self.asked_about
+                .borrow_mut()
+                .insert(hint.position.character);
+            (hint.data == Some(true.into())).then(|| self.color.get())
+        }
+    }
+
+    fn values_editor(
+        cx: &mut TestAppContext,
+        provider: Rc<Values>,
+    ) -> (Entity<EditorState>, VisualTestContext) {
+        cx.update(crate::init);
+        let mut editor = None;
+        let window = cx.open_window(size(px(400.), px(140.)), |window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx)
+                    .line_number(false)
+                    .default_value("alpha beta");
+                state.lsp_mut().inlay_hint_provider = Some(provider);
+                state
+            });
+            editor = Some(state.clone());
+            UnderlinedHarness(state)
+        });
+        (
+            editor.unwrap(),
+            VisualTestContext::from_window(window.into(), cx),
+        )
+    }
+
+    /// The colors of the two hints in the last frame. It draws no frame of its own, so a change
+    /// that does not ask for one is not seen.
+    fn painted_hint_colors(cx: &mut VisualTestContext) -> [Hsla; 2] {
+        let mut underlines = cx.update(|window, _| window.painted_underlines());
+        underlines.sort_by(|a, b| a.bounds.origin.x.0.total_cmp(&b.bounds.origin.x.0));
+        let [first, second] = underlines.as_slice() else {
+            panic!("expected two hints, got: {underlines:?}");
+        };
+        [first.color, second.color]
+    }
+
+    /// Lets the request of the last frame run and its answer arrive.
+    fn answer_inlay_hints(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn inlay_hints_take_the_color_of_their_provider(cx: &mut TestAppContext) {
+        let provider = Values::new(gpui::green());
+        let (editor, mut cx) = values_editor(cx, provider.clone());
+        let cx = &mut cx;
+        let muted = editor.read_with(cx, |state, _| state.editor_style.muted_foreground);
+        assert_ne!(muted, gpui::green());
+        answer_inlay_hints(cx);
+        assert_eq!(painted_hint_colors(cx), [gpui::green(), muted]);
+
+        // A redraw is enough for another color.
+        let requests = provider.requests.get();
+        provider.color.set(gpui::blue());
+        editor.update(cx, |_, cx| cx.notify());
+        assert_eq!(painted_hint_colors(cx), [gpui::blue(), muted]);
+
+        editor.update(cx, |state, cx| state.set_disabled(true, cx));
+        assert_eq!(
+            painted_hint_colors(cx),
+            [gpui::blue(), muted].map(|color| color.opacity(0.5))
+        );
+        editor.update(cx, |state, cx| state.set_disabled(false, cx));
+        answer_inlay_hints(cx);
+        assert_eq!(painted_hint_colors(cx), [gpui::blue(), muted]);
+        assert_eq!(provider.requests.get(), requests);
+
+        // Every answer is drawn, also one that is the same as the last.
+        editor.update(cx, |state, cx| state.refresh(cx));
+        provider.color.set(gpui::green());
+        answer_inlay_hints(cx);
+        assert_eq!(painted_hint_colors(cx), [gpui::green(), muted]);
+
+        // Only `data` changes here, not what the hints say.
+        provider.marked.set(1);
+        editor.update(cx, |state, cx| state.refresh(cx));
+        answer_inlay_hints(cx);
+        assert_eq!(painted_hint_colors(cx), [muted, gpui::green()]);
+    }
+
+    #[gpui::test]
+    fn a_provider_colors_only_the_hints_of_its_own_last_answer(cx: &mut TestAppContext) {
+        let first = Values::new(gpui::green());
+        let (editor, mut cx) = values_editor(cx, first.clone());
+        let cx = &mut cx;
+        let muted = editor.read_with(cx, |state, _| state.editor_style.muted_foreground);
+        answer_inlay_hints(cx);
+        assert_eq!(painted_hint_colors(cx), [gpui::green(), muted]);
+        assert_eq!(first.asked_about.take(), BTreeSet::from([5, 10]));
+
+        // Until the answer to an edit, the provider is asked about the hints of the last one. They
+        // moved with the text, but have the positions that it gave them.
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.replace_text_in_range(Some(0..0), "x", window, cx)
+            })
+        });
+        let offsets = editor.read_with(cx, |state, _| {
+            let inlays = &state.extras.lsp.inlay_hints.inlays;
+            [inlays[0].offset, inlays[1].offset]
+        });
+        assert_eq!(offsets, [6, 11]);
+        assert_eq!(painted_hint_colors(cx), [gpui::green(), muted]);
+        assert_eq!(first.asked_about.take(), BTreeSet::from([5, 10]));
+
+        let second = Values::new(gpui::blue());
+        editor.update(cx, |state, cx| {
+            state.lsp_mut().inlay_hint_provider = Some(second.clone());
+            state.refresh(cx);
+        });
+        assert_eq!(painted_hint_colors(cx), [muted, muted]);
+        assert!(second.asked_about.borrow().is_empty(), "not its answer");
+        answer_inlay_hints(cx);
+        assert_eq!(painted_hint_colors(cx), [gpui::blue(), muted]);
+        assert_eq!(second.asked_about.take(), BTreeSet::from([6, 11]));
+
+        // Nobody is asked about hints that outlive their provider.
+        editor.update(cx, |state, cx| {
+            state.lsp_mut().inlay_hint_provider = None;
+            state.refresh(cx);
+        });
+        assert_eq!(painted_hint_colors(cx), [muted, muted]);
+        for provider in [first, second] {
+            assert!(provider.asked_about.borrow().is_empty());
+        }
     }
 
     #[gpui::test]
@@ -9541,6 +10092,415 @@ mod tests {
         assert_ne!(wider, version);
     }
 
+    /// Prose long enough that a frame with no wrap budget leaves lines to wrap.
+    fn long_wrapped_editor(cx: &mut TestAppContext) -> (Entity<EditorState>, VisualTestContext) {
+        TEST_WRAP_BUDGET.with(|budget| budget.set(Some(Duration::ZERO)));
+        let text = (0..300)
+            .map(|line| format!("{line} {}", "some words to wrap ".repeat(1 + line % 5)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (editor, window) = decoration_editor(cx, &text, true);
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        (editor, cx)
+    }
+
+    fn draw_frame(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    /// Draw frames until no line waits to be wrapped; returns how many it took.
+    fn draw_until_wrapped(editor: &Entity<EditorState>, cx: &mut VisualTestContext) -> usize {
+        let mut frames = 0;
+        while cx.update(|_, cx| editor.read(cx).display_map.has_stale_lines()) {
+            frames += 1;
+            assert!(frames < 2000, "the wrap must finish");
+            draw_frame(cx);
+        }
+        frames
+    }
+
+    /// The rows of each buffer line, wrapped in full at the editor's current width.
+    fn fully_wrapped_rows(editor: &Entity<EditorState>, cx: &mut App) -> Vec<usize> {
+        let state = editor.read(cx);
+        let (font, font_size) = state.display_map.font();
+        let mut map = DisplayMap::new(font.clone(), font_size, state.display_map.wrap_width());
+        let tab_size = state.mode.tab_size().tab_size;
+        let wrapping_indent = state.wrapping_indent;
+        let text = state.text.clone();
+        map.set_tab_size(tab_size, cx);
+        map.set_wrapping_indent(wrapping_indent, cx);
+        map.ensure_text_prepared(&text, cx);
+        (0..map.buffer_line_count())
+            .map(|line| map.visible_wrap_row_count_for_buffer_line(line))
+            .collect()
+    }
+
+    fn rows_per_line(editor: &Entity<EditorState>, cx: &App) -> Vec<usize> {
+        let map = &editor.read(cx).display_map;
+        (0..map.buffer_line_count())
+            .map(|line| map.visible_wrap_row_count_for_buffer_line(line))
+            .collect()
+    }
+
+    /// A reveal asked for while lines above the target still wait to be wrapped lands on the
+    /// target once wrapping settles, not short of it (#5052).
+    #[gpui::test]
+    fn revealing_a_far_offset_while_lines_wait_to_wrap_lands_on_it(cx: &mut TestAppContext) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+        // Wider: every line wraps to fewer rows, so stale lines above the target hold too many.
+        cx.simulate_resize(size(px(480.), px(140.)));
+        draw_frame(&mut cx);
+        assert!(
+            cx.update(|_, cx| editor.read(cx).display_map.has_stale_lines_in(0..290)),
+            "lines above the target still wait to be wrapped"
+        );
+        let target = cx.update(|_, cx| {
+            let state = editor.read(cx);
+            state.text.line_start_offset(290)
+        });
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(target..target, cx);
+            })
+        });
+        draw_until_wrapped(&editor, &mut cx);
+        draw_frame(&mut cx);
+        cx.update(|_, cx| {
+            let state = editor.read(cx);
+            let visible = state.last_layout.as_ref().unwrap().visible_range.clone();
+            assert!(visible.contains(&290), "line 290 in {visible:?}");
+        });
+    }
+
+    /// After a width change, the lines on screen are wrapped for the new width in the frame
+    /// that draws them; the others follow over the next frames and end as a full wrap.
+    #[gpui::test]
+    fn a_width_change_wraps_the_visible_lines_first_and_the_rest_over_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        assert!(
+            cx.update(|_, cx| editor.read(cx).display_map.has_stale_lines()),
+            "the first layout leaves lines to wrap"
+        );
+        assert!(draw_until_wrapped(&editor, &mut cx) > 1);
+        cx.update(|_, cx| assert_eq!(rows_per_line(&editor, cx), fully_wrapped_rows(&editor, cx)));
+
+        cx.simulate_resize(size(px(330.), px(140.)));
+        draw_frame(&mut cx);
+        cx.update(|_, cx| {
+            let state = editor.read(cx);
+            assert!(
+                state.display_map.has_stale_lines(),
+                "lines off screen still wait"
+            );
+            let visible = state.last_layout.as_ref().unwrap().visible_range.clone();
+            let full = fully_wrapped_rows(&editor, cx);
+            let rows = rows_per_line(&editor, cx);
+            assert_eq!(rows[visible.clone()], full[visible]);
+        });
+
+        draw_until_wrapped(&editor, &mut cx);
+        cx.update(|_, cx| {
+            let full = fully_wrapped_rows(&editor, cx);
+            assert_eq!(rows_per_line(&editor, cx), full);
+            assert_eq!(
+                editor.read(cx).display_map.display_row_count(),
+                full.iter().sum::<usize>()
+            );
+        });
+    }
+
+    /// While the lines above the viewport are wrapped again, the text at its top stays there.
+    #[gpui::test]
+    fn the_text_at_the_top_stays_while_the_lines_above_are_wrapped(cx: &mut TestAppContext) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+
+        let line_height = cx.update(|_, cx| {
+            let state = editor.read(cx);
+            state.last_layout.as_ref().unwrap().line_height
+        });
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_scroll_offset(point(px(0.), -line_height * 150.5), cx);
+            });
+        });
+        draw_frame(&mut cx);
+        let before = cx.update(|_, cx| editor.read(cx).scroll_anchor(line_height).unwrap());
+        // Where the text that was at the top is drawn: its row, and how far the viewport
+        // starts past that row's top.
+        let top = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let state = editor.read(cx);
+                let line_height = f64::from(f32::from(line_height));
+                let row = state
+                    .display_map
+                    .offset_to_display_row(before.offset, false);
+                -state.effective_scroll_y_f64() - row as f64 * line_height
+            })
+        };
+        assert!((top(&mut cx) - before.past_row_top).abs() < 0.01);
+
+        cx.simulate_resize(size(px(330.), px(140.)));
+        let mut frames = 0;
+        loop {
+            draw_frame(&mut cx);
+            assert!(
+                (top(&mut cx) - before.past_row_top).abs() < 0.01,
+                "frame {frames}: the text moved by {}",
+                top(&mut cx) - before.past_row_top
+            );
+            frames += 1;
+            if !cx.update(|_, cx| editor.read(cx).display_map.has_stale_lines()) {
+                break;
+            }
+            assert!(frames < 2000);
+        }
+        let moved = cx.update(|_, cx| {
+            let map = &editor.read(cx).display_map;
+            map.offset_to_display_row(before.offset, false)
+        });
+        assert!(
+            moved < 150,
+            "the lines above take fewer rows at the wider width: {moved}"
+        );
+    }
+
+    /// After a font size change, the lines on screen are wrapped in the new font in the frame
+    /// that draws them; the others follow over the next frames and end as a full wrap.
+    #[gpui::test]
+    fn a_font_size_change_wraps_the_visible_lines_first_and_the_rest_over_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+
+        // The second size comes while lines still wait for the first, as when zooming on.
+        for size in [24., 20.] {
+            cx.update(|window, _| window.set_rem_size(px(size)));
+            draw_frame(&mut cx);
+            cx.update(|_, cx| {
+                let state = editor.read(cx);
+                assert_eq!(state.display_map.font().1, px(size));
+                assert!(
+                    state.display_map.has_stale_lines(),
+                    "lines off screen still wait"
+                );
+                let visible = state.last_layout.as_ref().unwrap().visible_range.clone();
+                let full = fully_wrapped_rows(&editor, cx);
+                assert_eq!(rows_per_line(&editor, cx)[visible.clone()], full[visible]);
+            });
+        }
+
+        assert!(draw_until_wrapped(&editor, &mut cx) > 1);
+        cx.update(|_, cx| assert_eq!(rows_per_line(&editor, cx), fully_wrapped_rows(&editor, cx)));
+    }
+
+    /// A font size change moves every row and leaves lines above the viewport to wrap: the
+    /// text at the top of the viewport stays there, as far into its row as before.
+    #[gpui::test]
+    fn the_text_at_the_top_stays_when_the_font_size_changes(cx: &mut TestAppContext) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+        let line_height = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| editor.read(cx).last_layout.as_ref().unwrap().line_height)
+        };
+        let old_height = line_height(&mut cx);
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_scroll_offset(point(px(0.), -old_height * 150.75), cx);
+            });
+        });
+        draw_frame(&mut cx);
+
+        for rem_size in [24., 11.] {
+            let height = line_height(&mut cx);
+            let before = cx.update(|_, cx| editor.read(cx).scroll_anchor(height).unwrap());
+            let part_of_row = before.past_row_top / f64::from(f32::from(height));
+
+            cx.update(|window, _| window.set_rem_size(px(rem_size)));
+            let mut frames = 0;
+            loop {
+                draw_frame(&mut cx);
+                let new_height = line_height(&mut cx);
+                assert_ne!(new_height, height);
+                let rows_past = cx.update(|_, cx| {
+                    let state = editor.read(cx);
+                    let row = state
+                        .display_map
+                        .offset_to_display_row(before.offset, false);
+                    -state.effective_scroll_y_f64() / f64::from(f32::from(new_height)) - row as f64
+                });
+                assert!(
+                    (rows_past - part_of_row).abs() < 0.01,
+                    "{rem_size} px, frame {frames}: {rows_past} rows past the text, not {part_of_row}"
+                );
+                frames += 1;
+                if !cx.update(|_, cx| editor.read(cx).display_map.has_stale_lines()) {
+                    break;
+                }
+                assert!(frames < 2000);
+            }
+            assert!(frames > 1);
+        }
+    }
+
+    /// The lines hidden by a fold on screen are left to the frames that follow, like the other
+    /// lines off screen.
+    #[gpui::test]
+    fn a_font_size_change_leaves_folded_lines_to_later_frames(cx: &mut TestAppContext) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                let folds = vec![FoldRange::new(0, 200), FoldRange::new(280, 299)];
+                state.apply_highlighter_fold_candidates(folds, cx);
+                assert!(state.set_folded(0, true, cx));
+                assert!(state.set_folded(280, true, cx));
+                let map = &state.display_map;
+                let count = map.buffer_line_count();
+                for line in 0..count {
+                    let next = (line + 1..count).find(|&line| !map.is_buffer_line_hidden(line));
+                    assert_eq!(map.next_visible_line(line), next.unwrap_or(count), "{line}");
+                }
+            })
+        });
+        draw_frame(&mut cx);
+
+        cx.update(|window, _| window.set_rem_size(px(24.)));
+        WALKED_LINES.with(|walked| walked.set(0));
+        draw_frame(&mut cx);
+        // Going over the hidden lines would take the budget of the others in a long fold.
+        let walked = WALKED_LINES.with(|walked| walked.get());
+        assert!((2..100).contains(&walked), "{walked} lines");
+        cx.update(|_, cx| {
+            let state = editor.read(cx);
+            let visible = &state.last_layout.as_ref().unwrap().visible_buffer_lines;
+            assert!(visible.iter().any(|&line| line > 199), "{visible:?}");
+            let waits = |line| state.display_map.has_stale_lines_in(line..line + 1);
+            assert!(!visible.iter().any(|&line| waits(line)));
+            assert!((1..199).filter(|&line| waits(line)).count() > 190);
+        });
+        draw_until_wrapped(&editor, &mut cx);
+    }
+
+    /// A font size of 0, as at the start of a zoom, leaves a scroll offset to go on from.
+    #[gpui::test]
+    fn a_font_size_of_zero_keeps_the_scroll_offset_finite(cx: &mut TestAppContext) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+        for font_size in [0., 16.] {
+            cx.update(|window, _| window.set_rem_size(px(font_size)));
+            draw_frame(&mut cx);
+            let y = cx.update(|_, cx| editor.read(cx).effective_scroll_y_f64());
+            assert!(y.is_finite(), "{y} at a font size of {font_size}");
+        }
+    }
+
+    /// A caret on screen when the font grows is still on screen in that frame and once the wrap
+    /// ends, though the lines above it take more rows than they had.
+    #[gpui::test]
+    fn a_caret_on_screen_stays_there_when_the_font_grows(cx: &mut TestAppContext) {
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        cx.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+        cx.simulate_resize(size(px(240.), px(600.)));
+        draw_frame(&mut cx);
+        draw_until_wrapped(&editor, &mut cx);
+        // On the last row that is whole in the viewport.
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                let line_height = state.last_layout.as_ref().unwrap().line_height;
+                let row = (state.input_bounds.size.height / line_height).floor() as usize - 1;
+                let map = &state.display_map;
+                let caret = map.display_pos_to_buffer_pos(crate::input::DisplayPoint::new(row, 0));
+                let caret = state.text.line_start_offset(caret.line) + caret.col;
+                state.set_selected_range(caret..caret, cx);
+            })
+        });
+        draw_frame(&mut cx);
+
+        cx.update(|window, _| window.set_rem_size(px(32.)));
+        let mut waiting = true;
+        while waiting {
+            draw_frame(&mut cx);
+            waiting = cx.update(|_, cx| {
+                let state = editor.read(cx);
+                let line_height = state.last_layout.as_ref().unwrap().line_height;
+                let row = state
+                    .display_map
+                    .offset_to_display_row(state.active_selection().cursor_offset(), false);
+                let top =
+                    row as f64 * f64::from(f32::from(line_height)) + state.effective_scroll_y_f64();
+                let viewport = f64::from(f32::from(state.input_bounds.size.height));
+                assert!(
+                    top >= -0.01 && top + f64::from(f32::from(line_height)) <= viewport + 0.01,
+                    "the caret's row starts at {top} in a viewport of {viewport}"
+                );
+                state.display_map.has_stale_lines()
+            });
+        }
+    }
+
+    /// Moving the caret through lines not wrapped yet goes through their estimated rows to
+    /// the end of the text, and each frame shows the caret on lines wrapped for it.
+    #[gpui::test]
+    fn the_caret_moves_through_lines_not_wrapped_yet(cx: &mut TestAppContext) {
+        use crate::input::{MoveDown, MovePageDown};
+
+        let (editor, mut cx) = long_wrapped_editor(cx);
+        draw_frame(&mut cx);
+        let last_line = cx.update(|_, cx| editor.read(cx).display_map.buffer_line_count() - 1);
+        let mut previous = 0;
+        let mut crossed_waiting_lines = false;
+        for step in 0.. {
+            assert!(step < 500, "the caret must reach the end");
+            let line = cx.update(|window, cx| {
+                editor.update(cx, |state, cx| {
+                    crossed_waiting_lines |= state.display_map.has_stale_lines();
+                    if step % 2 == 0 {
+                        state.page_down(&MovePageDown, window, cx);
+                    } else {
+                        state.down(&MoveDown, window, cx);
+                    }
+                    state.cursor_position().line as usize
+                })
+            });
+            assert!(
+                line >= previous,
+                "step {step}: back from {previous} to {line}"
+            );
+            previous = line;
+
+            draw_frame(&mut cx);
+            cx.update(|_, cx| {
+                let state = editor.read(cx);
+                let visible = state.last_layout.as_ref().unwrap().visible_range.clone();
+                assert!(
+                    visible.contains(&line),
+                    "step {step}: line {line} off screen"
+                );
+                let full = fully_wrapped_rows(&editor, cx);
+                assert_eq!(rows_per_line(&editor, cx)[visible.clone()], full[visible]);
+            });
+            if line == last_line {
+                break;
+            }
+        }
+        assert!(crossed_waiting_lines);
+    }
+
     #[gpui::test]
     fn custom_gutter_gaps_keep_reordered_columns_and_hit_testing_aligned(cx: &mut TestAppContext) {
         let (editor, window) = decoration_editor(cx, "a\n  b\nc", false);
@@ -9695,6 +10655,226 @@ mod tests {
             );
             assert_eq!(fills.len(), 1);
             assert_eq!(frames.len(), 1);
+        });
+    }
+
+    /// Answers with every `name` in the text.
+    struct Names;
+
+    impl crate::input::DocumentHighlightProvider for Names {
+        fn document_highlights(
+            &self,
+            text: &Rope,
+            _: usize,
+            _: &mut Window,
+            _: &mut App,
+        ) -> gpui::Task<anyhow::Result<Vec<lsp_types::DocumentHighlight>>> {
+            let position = |ix: usize| text.offset_to_position(ix);
+            let highlights = text
+                .to_string()
+                .match_indices("name")
+                .map(|(ix, name)| lsp_types::DocumentHighlight {
+                    range: lsp_types::Range::new(position(ix), position(ix + name.len())),
+                    kind: None,
+                })
+                .collect();
+            gpui::Task::ready(Ok(highlights))
+        }
+    }
+
+    /// An editor with focus and the answer of [`Names`].
+    fn document_highlight_editor(
+        cx: &mut TestAppContext,
+        text: String,
+        wrap: bool,
+    ) -> (Entity<EditorState>, VisualTestContext) {
+        let (editor, window) = decoration_editor(cx, "", wrap);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                let mut long_lines = state.long_lines.borrow_mut();
+                long_lines.forced_advance = Some(px(8.));
+                long_lines.trust_shaped_windows = true;
+                drop(long_lines);
+                state.set_value(text, window, cx);
+                state.lsp_mut().document_highlight_provider = Some(Rc::new(Names));
+                state.focus(window, cx);
+            });
+        });
+        // The first frame after the window is active asks.
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    /// How many rows the layout of the highlights goes over. Of the names on
+    /// shaped rows, those in view have to be painted, and no other.
+    fn rows_walked_for_document_highlights(
+        editor: &Entity<EditorState>,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let state = editor.read(cx);
+            let layout = state.last_layout.as_ref().unwrap();
+            let view = state.input_bounds;
+            let mut bounds = view;
+            bounds.origin.x += state.scroll_offset().x;
+
+            let origin = bounds.origin + point(layout.text_origin_x, px(0.));
+            let text = state.text.to_string();
+            let names = text.match_indices("name").filter_map(|(ix, name)| {
+                let range = ix..ix + name.len();
+                let rows = TextElement::<EditorMode>::layout_range_corners(&range, layout)?;
+                Some(Bounds::from_corners(
+                    origin + rows[0].top_left,
+                    origin + rows[0].bottom_right,
+                ))
+            });
+            // A row that is not shaped has no width.
+            let is_in_columns = |name: &Bounds<Pixels>| {
+                name.size.width > px(0.) && name.left() < view.right() && name.right() > view.left()
+            };
+            let shaped = names.filter(is_in_columns).collect::<Vec<_>>();
+            // A name scrolled below the line numbers is not painted.
+            let mut text_area = view;
+            text_area.origin.x += layout.line_number_width;
+            text_area.size.width -= layout.line_number_width;
+            let in_view = shaped.iter().filter(|name| name.intersects(&text_area));
+            assert_eq!(window.rendered_scene().paths.len(), in_view.count());
+            assert!(!shaped.is_empty());
+
+            WALKED_ROWS.set(0);
+            let (fills, frames) = TextElement::new(editor.clone())
+                .layout_range_decorations(layout, &bounds, window, view, cx);
+            assert!(frames.is_empty());
+            // Those in the margin of each side are placed, and then not painted.
+            let (placed, shaped) = (fills.len(), shaped.len());
+            assert!(
+                (shaped..=shaped + 2).contains(&placed),
+                "{placed} of {shaped}"
+            );
+            WALKED_ROWS.get()
+        })
+    }
+
+    #[gpui::test]
+    fn document_highlights_outside_the_visible_lines_get_no_layout(cx: &mut TestAppContext) {
+        let (editor, mut cx) = document_highlight_editor(cx, "name\n".repeat(10_000), false);
+        for fold in [false, true] {
+            if fold {
+                // Its lines are between two visible ones, but not visible.
+                editor.update(&mut cx, |state, cx| {
+                    state.apply_highlighter_fold_candidates(vec![FoldRange::new(1, 9_000)], cx);
+                    assert!(state.set_folded(1, true, cx));
+                });
+            }
+            let walked = rows_walked_for_document_highlights(&editor, &mut cx);
+            let lines = editor.read_with(&cx, |state, _| {
+                state.last_layout.as_ref().unwrap().lines.len()
+            });
+            assert!(lines < 100, "{lines} lines");
+            // One name in each visible line, all of them in one walk.
+            assert_eq!(walked, lines);
+        }
+    }
+
+    #[gpui::test]
+    fn document_highlights_out_of_view_in_a_long_line_get_no_layout(cx: &mut TestAppContext) {
+        let names = "name ".repeat(1_000);
+        for (text, wrap, scroll) in [
+            // Some 50 names in view, below a hundred rows.
+            (names.clone(), true, point(px(0.), px(-2_000.))),
+            // Shaped around the view.
+            (names.clone(), false, point(px(-2_000.), px(0.))),
+            // A tab is not one cell wide, so its line is shaped whole.
+            (names + "\t", false, point(px(-2_000.), px(0.))),
+        ] {
+            let (editor, mut cx) = document_highlight_editor(cx, text, wrap);
+            editor.update(&mut cx, |state, cx| state.set_scroll_offset(scroll, cx));
+            let walked = rows_walked_for_document_highlights(&editor, &mut cx);
+            editor.read_with(&cx, |state, _| {
+                assert_eq!(state.scroll_offset(), scroll);
+                let rows = &state.last_layout.as_ref().unwrap().lines[0].wrapped_lines;
+                // One walk, which ends at the last name in view.
+                let most = if wrap { rows.len() - 1 } else { 1 };
+                assert!(walked <= most, "{walked} of {} rows", rows.len());
+            });
+        }
+    }
+
+    /// Two hints right beside the name in `f(name)`, one on each side of it.
+    struct HintsBesideName;
+
+    impl crate::input::InlayHintProvider for HintsBesideName {
+        fn inlay_hints(
+            &self,
+            _: &Rope,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> gpui::Task<anyhow::Result<Vec<lsp_types::InlayHint>>> {
+            let hint = |column, label: &str, kind| lsp_types::InlayHint {
+                position: lsp_types::Position::new(0, column),
+                label: lsp_types::InlayHintLabel::String(label.into()),
+                kind,
+                text_edits: None,
+                tooltip: None,
+                padding_left: None,
+                padding_right: None,
+                data: None,
+            };
+            gpui::Task::ready(Ok(vec![
+                hint(2, "'a ", None),
+                hint(6, "last:", Some(lsp_types::InlayHintKind::PARAMETER)),
+            ]))
+        }
+    }
+
+    #[gpui::test]
+    fn document_highlights_leave_out_the_hints_beside_a_name(cx: &mut TestAppContext) {
+        let (editor, mut cx) = document_highlight_editor(cx, "f(name)".into(), false);
+        // The left edge and the width of the only highlight.
+        let highlight = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_scene().paths.len(), 1);
+                let state = editor.read(cx);
+                let (layout, bounds) = (state.last_layout.as_ref().unwrap(), state.input_bounds);
+                let highlights = TextElement::<EditorMode>::layout_document_highlights(
+                    state, layout, &bounds, bounds, window, cx,
+                );
+                let [(corners, _)] = &highlights[..] else {
+                    panic!("{} highlights", highlights.len());
+                };
+                let (left, right) = (corners[0].top_left.x, corners[0].top_right.x);
+                (left, right - left)
+            })
+        };
+        let (left, width) = highlight(&mut cx);
+
+        editor.update(&mut cx, |state, cx| {
+            state.lsp_mut().inlay_hint_provider = Some(Rc::new(HintsBesideName));
+            state.refresh(cx);
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        let (moved, same_width) = highlight(&mut cx);
+        assert!(moved > left);
+        assert!((same_width - width).abs() < px(0.01), "{same_width}");
+
+        // Away from the name, its highlight is no longer painted.
+        editor.update(&mut cx, |state, cx| state.set_selected_range(1..1, cx));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_scene().paths.is_empty());
         });
     }
 
@@ -10432,7 +11612,7 @@ mod tests {
         let mask = Bounds::new(point(px(10.), px(0.)), size(px(10.), px(20.)));
 
         assert_eq!(
-            clamp_frame_to_content_mask(points, px(1.), mask),
+            clamp_frame_to_content_mask(points.clone(), px(1.), mask),
             vec![
                 point(px(10.5), px(2.5)),
                 point(px(19.5), px(2.5)),
@@ -10441,6 +11621,12 @@ mod tests {
                 point(px(10.5), px(2.5)),
             ]
         );
+
+        // Wholly beside the mask, both edges would meet in one line inside it.
+        for offset in [px(-11.), px(11.)] {
+            let points = points.iter().map(|p| point(p.x + offset, p.y)).collect();
+            assert!(clamp_frame_to_content_mask(points, px(1.), mask).is_empty());
+        }
     }
 
     #[test]
@@ -11194,6 +12380,7 @@ mod tests {
                     cursor_bounds: None,
                     text_align: gpui::TextAlign::Left,
                     content_width: px(800.),
+                    masked: false,
                 };
                 for k in 0..30_usize {
                     let row = first_display + k;

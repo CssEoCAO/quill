@@ -38,9 +38,7 @@ use crate::{
     text::selection::word_range_at,
     text::state::LineSpan,
     text::text_view::{LinkClickHandlerFn, handle_link_click},
-    text_selection::{
-        SelectionLayout, project_selection_lines, rows_extent_for_lines, whole_graphemes,
-    },
+    text_selection::{SelectionLayout, project_selection_lines, rows_extent_for_lines},
 };
 
 /// The style applied to one range of inline text.
@@ -2233,8 +2231,7 @@ fn project_selection(
                 selection_end,
             )
         })
-        // QUILL: a row can wrap inside a visible character.
-        .map(|range| Selection::from(whole_graphemes(text, range)))
+        .map(Selection::from)
 }
 
 /// Check if a `pos` is within a `bounds`, considering multi-line selections.
@@ -2527,7 +2524,6 @@ mod row_selection_tests {
         test_fonts::{BODY, WideMonoTextSystem},
     };
     use gpui::{AvailableSpace, TestApp, size};
-    use unicode_segmentation::UnicodeSegmentation as _;
 
     /// The byte range each laid-out row holds, a row's trailing space included.
     fn rows(layout: &TextLayout) -> Vec<Range<usize>> {
@@ -2630,11 +2626,6 @@ mod row_selection_tests {
 
         let row_left = text_layout.position_for_index(0).map(|origin| origin.x);
         let mut selection: Option<Selection> = None;
-        // QUILL: a visible character's code points on one row are taken
-        // together, by their middle. (offset, end, position, width)
-        let starts: std::collections::HashSet<usize> =
-            text.grapheme_indices(true).map(|(at, _)| at).collect();
-        let mut clusters: Vec<(usize, usize, Point<Pixels>, Pixels)> = Vec::new();
         for (offset, c) in text.char_indices() {
             let Some(mut pos) = text_layout.position_for_index(offset) else {
                 continue;
@@ -2649,20 +2640,6 @@ mod row_selection_tests {
                 }
                 _ => {}
             }
-            match clusters.last_mut() {
-                Some(last)
-                    if !starts.contains(&offset)
-                        && c != '\n'
-                        && last.1 == offset
-                        && last.2.y == pos.y =>
-                {
-                    last.1 = next_offset;
-                    last.3 += char_width;
-                }
-                _ => clusters.push((offset, next_offset, pos, char_width)),
-            }
-        }
-        for (offset, next_offset, pos, char_width) in clusters {
             let selection_pos = selection_bounds.map_or(pos, |bounds| point(pos.x, bounds.top()));
             let selection_height =
                 selection_bounds.map_or(line_height, |bounds| bounds.size.height);
@@ -2679,47 +2656,6 @@ mod row_selection_tests {
             }
         }
         selection
-    }
-
-    /// QUILL: a row that wraps inside a visible character selects all of
-    /// it or none, as a `TextView` has no later step to grow the range.
-    #[test]
-    fn a_wrapped_character_is_never_half_selected() {
-        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
-        in_prepaint(&mut app, |window, cx| {
-            let text = "ab 👨\u{200d}👩\u{200d}👧\u{200d}👦 cd";
-            let styled = StyledText::new(SharedString::from(text));
-            let layout = styled.layout().clone();
-            let mut element = gpui::IntoElement::into_any_element(styled);
-            let width = AvailableSpace::Definite(px(40.));
-            element.layout_as_root(size(width, AvailableSpace::MinContent), window, cx);
-            element.prepaint_at(point(px(0.), px(0.)), window, cx);
-            let line_height = layout.line_height();
-            let boundaries = text
-                .grapheme_indices(true)
-                .map(|(at, _)| at)
-                .chain([text.len()])
-                .collect::<Vec<_>>();
-            let points = (0..rows(&layout).len())
-                .flat_map(|row| {
-                    let y = line_height * (row as f32 + 0.5);
-                    (0..=10).map(move |x| point(px(x as f32 * 4.), y))
-                })
-                .collect::<Vec<_>>();
-            for &start in &points {
-                for &end in &points {
-                    let Some(range) = project_selection(text, &layout, None, start, end) else {
-                        continue;
-                    };
-                    assert!(
-                        boundaries.contains(&range.start) && boundaries.contains(&range.end),
-                        "{}..{} from {start:?} to {end:?}",
-                        range.start,
-                        range.end
-                    );
-                }
-            }
-        });
     }
 
     #[test]
@@ -2823,11 +2759,6 @@ mod row_selection_tests {
                                 start,
                                 end,
                             );
-                            // QUILL: the walk takes a row's part of a
-                            // wrapped character; a projection takes it all.
-                            let expected = expected.map(|walked| {
-                                whole_graphemes(text, walked.start..walked.end).into()
-                            });
                             let actual_layout =
                                 project_selection(text, &layout, selection_bounds, start, end);
                             let actual_painted =
@@ -3175,6 +3106,23 @@ pub(super) mod test_fonts {
         }
     }
 
+    thread_local! {
+        static CAP_HEIGHT_UNITS: Cell<f32> = const { Cell::new(700.) };
+    }
+
+    /// Runs `f` while the fonts state a capital height of `units` (in em
+    /// units), 0 as for a font that has none.
+    pub(crate) fn with_cap_height<R>(units: f32, f: impl FnOnce() -> R) -> R {
+        struct Reset(f32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAP_HEIGHT_UNITS.with(|cap_height| cap_height.set(self.0));
+            }
+        }
+        let _reset = Reset(CAP_HEIGHT_UNITS.with(|cap_height| cap_height.replace(units)));
+        f()
+    }
+
     /// Runs `f` while recording text submitted to [`PlatformTextSystem::layout_line`].
     pub(crate) fn record_shaped_lines<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
         SHAPED_LINE_RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Vec::new()));
@@ -3216,7 +3164,7 @@ pub(super) mod test_fonts {
                 line_gap: 0.,
                 underline_position: -100.,
                 underline_thickness: 50.,
-                cap_height: 700.,
+                cap_height: CAP_HEIGHT_UNITS.with(Cell::get),
                 x_height: 500.,
                 bounding_box: Bounds {
                     origin: point(0., -200.),

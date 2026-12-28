@@ -1,6 +1,3 @@
-// Modified by the Quill project (2026) from gpui-base 0.7.3 (Apache-2.0):
-// bidirectional text support and formatting spans in the input engine. See
-// third_party/gpui-base/QUILL-CHANGES.md.
 //! Text input: the shared editing engine and the three states built on it.
 //!
 //! Nothing here should be `pub` unless it is reachable from outside the crate.
@@ -16,11 +13,14 @@ pub(crate) const MASK_CHAR: char = '•';
 #[path = "editor/auto_close.rs"]
 mod auto_close;
 mod base;
-pub mod bidi_paragraph;
 #[path = "base/blink_cursor.rs"]
 pub(crate) mod blink_cursor;
+#[path = "editor/bracket_match.rs"]
+mod bracket_match;
 #[path = "base/change.rs"]
 mod change;
+#[path = "editor/comment.rs"]
+mod comment;
 #[path = "base/cursor.rs"]
 mod cursor;
 #[path = "editor/decorations.rs"]
@@ -41,12 +41,9 @@ mod indent_guides;
 #[path = "base/inline_tokens.rs"]
 mod inline_tokens;
 mod input;
-#[path = "base/text_spans.rs"]
-mod text_spans;
 #[path = "base/token_presentation.rs"]
 mod token_presentation;
 pub use inline_tokens::{InlineToken, InlineTokenError, InlineTokenSpan, InputContent};
-pub use text_spans::{TextSpan, TextSpanStyle, TextSpanStyler};
 pub(crate) use token_presentation::InlineTokenPresentation;
 pub use token_presentation::{
     InlineTokenClickEvent, InlineTokenClickListener, InlineTokenContext, InlineTokenHoverEvent,
@@ -62,8 +59,12 @@ mod language;
 pub mod language_config;
 #[path = "base/layout.rs"]
 mod layout;
+#[path = "editor/line_commands.rs"]
+mod line_commands;
 #[path = "editor/line_decorations.rs"]
 mod line_decorations;
+#[path = "base/long_lines.rs"]
+mod long_lines;
 #[path = "editor/lsp/mod.rs"]
 mod lsp;
 #[path = "base/mask_pattern.rs"]
@@ -76,6 +77,8 @@ pub(crate) use task_window::update_in_task_window;
 mod movement;
 #[path = "base/native.rs"]
 mod native;
+#[path = "editor/occurrences.rs"]
+mod occurrences;
 #[path = "base/rope_ext.rs"]
 mod rope_ext;
 mod scrollbar_presentation;
@@ -137,9 +140,10 @@ pub use line_decorations::{LineDecoration, LineDecorationCollection, LineDecorat
 pub use lsp::{
     CodeActionItem, CodeActionMenuState, CodeActionProvider, CompletionHighlighter,
     CompletionMenuOptions, CompletionMenuState, CompletionProvider, DefinitionProvider,
-    DocumentColorProvider, DocumentRangeSemanticTokensProvider, HoverPopoverState, HoverProvider,
-    InlayHintProvider, InputOverlayKind, Lsp, ShowDocumentHandler, highlight_characters,
-    highlight_contains, highlight_prefix,
+    DocumentColorProvider, DocumentHighlightProvider, DocumentRangeSemanticTokensProvider,
+    HoverPopoverState, HoverProvider, InlayHintProvider, InputOverlayKind, Lsp, RenameError,
+    RenameProvider, RenameSession, ShowDocumentHandler, SignatureHelpProvider,
+    highlight_characters, highlight_contains, highlight_prefix,
 };
 pub use lsp_types::Position;
 pub use mask_pattern::MaskPattern;

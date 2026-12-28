@@ -1,5 +1,3 @@
-// Modified by the Quill project (2026) from gpui-base 0.7.3 (Apache-2.0):
-// bidirectional text support in the input engine. See third_party/gpui-base/QUILL-CHANGES.md.
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -12,20 +10,26 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Element, ElementId, Entity, EntityId,
-    EventEmitter, Global, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InputEvent as _,
-    InspectorElementId, IntoElement, LayoutId, LineLayout, LongPressEvent, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, ShapedGlyph, ShapedRun, SharedString, Style, Subscription, TextLayout,
-    TouchDragEvent, TouchPhase, WeakEntity, Window, WrapBoundary, WrappedLineLayout, point, px,
+    AnyElement, AnyEntity, App, AppContext as _, Bounds, Context, Element, ElementId, Entity,
+    EntityId, EventEmitter, Global, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla,
+    InputEvent as _, InspectorElementId, IntoElement, LayoutId, LineLayout, LongPressEvent,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedGlyph, ShapedRun, SharedString, Style, Subscription,
+    TextLayout, TouchDragEvent, TouchPhase, WeakEntity, Window, WrapBoundary, WrappedLineLayout,
+    point, px,
 };
-use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation as _};
+use unicode_segmentation::UnicodeSegmentation as _;
+use web_time::Instant;
 
 use crate::text_boundary::{line_range_at, word_range_at};
 use crate::touch_selection::{
     EdgeDrag, SelectionEdge, TouchHandle, TouchSelectionSnapshot, caret_in_view, caret_line_box,
 };
 use crate::{AutoScroll, GlobalState};
+
+mod scrolled_out;
+
+use scrolled_out::{KeptParticipant, ScrolledOut, SettledGeometry, SpanEnd};
 
 /// An opaque selection layer identifier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -135,8 +139,6 @@ pub struct TextSelectionSnapshot {
     is_selecting: bool,
     window_points: Option<TextSelectionWindowPoints>,
     coverage: TextSelectionCoverage,
-    /// QUILL: made by select all, not by where a pointer went.
-    select_all: bool,
 }
 
 /// How much of one participant participates in a window selection.
@@ -162,7 +164,6 @@ impl TextSelectionSnapshot {
             is_selecting: false,
             window_points: None,
             coverage: TextSelectionCoverage::Bounded,
-            select_all: false,
         }
     }
 
@@ -186,12 +187,6 @@ impl TextSelectionSnapshot {
     pub(crate) const fn with_coverage(mut self, coverage: TextSelectionCoverage) -> Self {
         self.coverage = coverage;
         self
-    }
-
-    /// QUILL: whether select all made this selection: its end points then
-    /// sit on the first and last glyphs, not where a pointer went.
-    pub const fn is_select_all(&self) -> bool {
-        self.select_all
     }
 
     /// Returns the stable anchor endpoint.
@@ -244,6 +239,9 @@ pub struct TextSelectionRegistration {
     self_scroll: bool,
     selection_edges: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
     rendered: Option<WeakEntity<RenderedMarker>>,
+    /// The reporting element, the same for a list row drawn again after it
+    /// scrolled out of view. Set along with `rendered`.
+    path: Option<GlobalElementId>,
 }
 
 impl TextSelectionRegistration {
@@ -261,6 +259,7 @@ impl TextSelectionRegistration {
             self_scroll: false,
             selection_edges: None,
             rendered: None,
+            path: None,
         }
     }
 
@@ -287,6 +286,9 @@ impl TextSelectionRegistration {
                     |_, _| RenderedMarker,
                 )
                 .downgrade(),
+        );
+        self.path = Some(
+            window.with_global_id("text-selection-participant".into(), |path, _| path.clone()),
         );
         self
     }
@@ -385,63 +387,6 @@ impl TextSelectionRegistration {
     }
 }
 
-/// Glyph geometry of laid-out text, as the selection machinery reads it. `TextLayout`
-/// implements it; text that does its own layout (bidirectional paragraphs, whose rows
-/// are not a left-to-right sequence of glyphs) supplies another implementation through
-/// [`TextSelectionRun::with_geometry`].
-pub trait RunGeometry {
-    /// Byte length of the laid-out text.
-    fn len(&self) -> usize;
-    /// Height of one row.
-    fn line_height(&self) -> Pixels;
-    /// Window-coordinate bounds of the text.
-    fn bounds(&self) -> Bounds<Pixels>;
-    /// Window position of the caret at byte offset `index`.
-    fn position_for_index(&self, index: usize) -> Option<Point<Pixels>>;
-    /// The byte offset under `position` (`Ok`), or the nearest one (`Err`).
-    fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize>;
-    /// The top of the first row and the bottom of the last, in window coordinates.
-    fn rows_extent(&self, line_height: Pixels) -> (Pixels, Pixels);
-    /// What a drag from `start` to `end` selects, when the geometry decides it itself
-    /// instead of leaving it to the left-to-right reading-order walk (text whose rows read
-    /// right to left selects the logical range between the two endpoints): `None` leaves
-    /// it to the walk, `Some(range)` is the answer (`Some(None)` selects nothing).
-    #[allow(clippy::option_option)]
-    fn selected_range(
-        &self,
-        _start: Point<Pixels>,
-        _end: Point<Pixels>,
-    ) -> Option<Option<Range<usize>>> {
-        None
-    }
-}
-
-impl RunGeometry for TextLayout {
-    fn len(&self) -> usize {
-        TextLayout::len(self)
-    }
-    fn line_height(&self) -> Pixels {
-        TextLayout::line_height(self)
-    }
-    fn bounds(&self) -> Bounds<Pixels> {
-        TextLayout::bounds(self)
-    }
-    fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
-        TextLayout::position_for_index(self, index)
-    }
-    fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
-        TextLayout::index_for_position(self, position)
-    }
-    fn rows_extent(&self, line_height: Pixels) -> (Pixels, Pixels) {
-        rows_extent_for_lines(
-            &self.line_layouts(),
-            self.bounds().top(),
-            TextLayout::line_height(self),
-            line_height,
-        )
-    }
-}
-
 /// Laid-out text reported by a plain selection participant during paint.
 #[derive(Clone)]
 pub struct TextSelectionRun {
@@ -451,8 +396,6 @@ pub struct TextSelectionRun {
     text: SharedString,
     /// Laid-out glyph geometry in window coordinates.
     layout: TextLayout,
-    /// Geometry of text that lays itself out; replaces `layout` when set.
-    geometry: Option<Rc<dyn RunGeometry>>,
     /// The run's window-coordinate paint bounds.
     bounds: Bounds<Pixels>,
     /// The boundary a triple-click drag snaps to in this run.
@@ -475,33 +418,8 @@ impl TextSelectionRun {
             document_order: 0,
             text: text.into(),
             layout,
-            geometry: None,
             bounds,
             triple_click: TripleClickSelection::LogicalLine,
-        }
-    }
-
-    /// Creates a run whose geometry comes from `geometry` instead of a `TextLayout`.
-    pub fn with_geometry(
-        text: impl Into<SharedString>,
-        geometry: Rc<dyn RunGeometry>,
-        bounds: Bounds<Pixels>,
-    ) -> Self {
-        Self {
-            document_order: 0,
-            text: text.into(),
-            layout: TextLayout::default(),
-            geometry: Some(geometry),
-            bounds,
-            triple_click: TripleClickSelection::LogicalLine,
-        }
-    }
-
-    /// The geometry the selection reads: the custom one, else the `TextLayout`.
-    fn geo(&self) -> &dyn RunGeometry {
-        match &self.geometry {
-            Some(geometry) => geometry.as_ref(),
-            None => &self.layout,
         }
     }
 
@@ -600,45 +518,6 @@ fn selection_range_for_run(
     selection_start: Point<Pixels>,
     selection_end: Point<Pixels>,
 ) -> Option<Range<usize>> {
-    // QUILL: never half of a visible character (a flag is two code points,
-    // a family seven), whichever path below chose the range.
-    let range = unsnapped_range_for_run(run, selection_start, selection_end)?;
-    Some(whole_graphemes(&run.text, range))
-}
-
-/// QUILL: `range` grown to the grapheme cluster boundaries around it.
-pub(crate) fn whole_graphemes(text: &str, range: Range<usize>) -> Range<usize> {
-    let boundary = |at: usize| {
-        GraphemeCursor::new(at, text.len(), true)
-            .is_boundary(text, 0)
-            .unwrap_or(true)
-    };
-    let mut start = range.start.min(text.len());
-    while start > 0 && !(text.is_char_boundary(start) && boundary(start)) {
-        start -= 1;
-    }
-    let mut end = range.end.min(text.len());
-    while end < text.len() && !(text.is_char_boundary(end) && boundary(end)) {
-        end += 1;
-    }
-    start..end
-}
-
-fn unsnapped_range_for_run(
-    run: &TextSelectionRun,
-    selection_start: Point<Pixels>,
-    selection_end: Point<Pixels>,
-) -> Option<Range<usize>> {
-    // QUILL: text that lays itself out (bidirectional paragraphs) has no
-    // `WrappedLineLayout` rows to walk; it is projected through its geometry.
-    if let Some(geometry) = &run.geometry {
-        return selection_range_for_geometry(
-            &run.text,
-            geometry.as_ref(),
-            selection_start,
-            selection_end,
-        );
-    }
     if run.text.len() != run.layout.len() || run.text.is_empty() {
         return None;
     }
@@ -1013,20 +892,11 @@ impl<'a> RowGeometry<'a> {
             && cursor_is_monotonic(cursor, row_start_local, row_end_local);
 
         if is_monotonic {
+            let row_text = &self.text[row_start_byte..row_end_byte];
             let mut cur_x = cursor.x_for_index(row_start_local);
-            // QUILL: a visible character is taken whole, by its middle. Its
-            // boundaries are the whole text's, also where a wrap split it.
-            let mut graphemes = GraphemeCursor::new(row_start_byte, self.text.len(), true);
-            let mut at = row_start_byte;
-            while at < row_end_byte {
-                let next = graphemes
-                    .next_boundary(self.text, 0)
-                    .ok()
-                    .flatten()
-                    .map_or(row_end_byte, |next| next.min(row_end_byte));
-                let local_offset = at - self.line_start;
-                let local_next = next - self.line_start;
-                at = next;
+            for (rel_offset, ch) in row_text.char_indices() {
+                let local_offset = row_start_local + rel_offset;
+                let local_next = local_offset + ch.len_utf8();
                 let x0 = cur_x;
                 let x1 = cursor.x_for_index(local_next);
                 cur_x = x1;
@@ -1213,103 +1083,6 @@ pub(crate) fn project_selection_lines(
     selection
 }
 
-/// QUILL: [`selection_range_for_run`] for a run with its own [`RunGeometry`],
-/// testing each character against the drag band.
-fn selection_range_for_geometry(
-    text: &str,
-    geo: &dyn RunGeometry,
-    selection_start: Point<Pixels>,
-    selection_end: Point<Pixels>,
-) -> Option<Range<usize>> {
-    if text.len() != geo.len() {
-        return None;
-    }
-
-    if text.is_empty() {
-        return None;
-    }
-
-    if let Some(decided) = geo.selected_range(selection_start, selection_end) {
-        return decided;
-    }
-
-    let line_height = geo.line_height();
-    // Each character is tested with its row's top and height, so a run whose
-    // rows all miss the band, or all lie strictly inside it with no endpoint
-    // on any row, has the same answer for every character. Decide those
-    // without the walk below, which scans the layout twice per character.
-    let (rows_top, rows_bottom) = geo.rows_extent(line_height);
-    let band_top = selection_start.y.min(selection_end.y);
-    let band_bottom = selection_start.y.max(selection_end.y);
-    if rows_bottom <= band_top || rows_top > band_bottom {
-        return None;
-    }
-    if band_top < rows_top && band_bottom >= rows_bottom {
-        return Some(0..text.len());
-    }
-
-    let mut range = None;
-    for (offset, cluster) in text.grapheme_indices(true) {
-        let next_offset = offset + cluster.len();
-        let Some(position) = geo.position_for_index(offset) else {
-            continue;
-        };
-
-        let char_width = geo
-            .position_for_index(next_offset)
-            .filter(|next| next.y == position.y)
-            .map_or_else(|| line_height.half(), |next| next.x - position.x);
-
-        if point_in_selection_band(
-            position,
-            char_width,
-            selection_start,
-            selection_end,
-            line_height,
-        ) {
-            range.get_or_insert(offset..offset).end = next_offset;
-        }
-    }
-    range
-}
-
-fn point_in_selection_band(
-    position: Point<Pixels>,
-    char_width: Pixels,
-    selection_start: Point<Pixels>,
-    selection_end: Point<Pixels>,
-    line_height: Pixels,
-) -> bool {
-    let point_in_line =
-        |point: Point<Pixels>| point.y >= position.y && point.y < position.y + line_height;
-    let top = selection_start.y.min(selection_end.y);
-    let bottom = selection_start.y.max(selection_end.y);
-    let x = position.x + char_width.half();
-
-    if position.y + line_height <= top || position.y > bottom {
-        return false;
-    }
-
-    if point_in_line(selection_start) && point_in_line(selection_end) {
-        let left = selection_start.x.min(selection_end.x);
-        let right = selection_start.x.max(selection_end.x);
-        return x >= left && x <= right;
-    }
-
-    let (top_point, bottom_point) = if selection_start.y < selection_end.y {
-        (selection_start, selection_end)
-    } else {
-        (selection_end, selection_start)
-    };
-    if point_in_line(top_point) {
-        x >= top_point.x
-    } else if point_in_line(bottom_point) {
-        x <= bottom_point.x
-    } else {
-        true
-    }
-}
-
 /// The top of the first laid-out row of `lines` and the bottom of its last one,
 /// each row `row_height` tall while rows advance by `layout_line_height`.
 pub(crate) fn rows_extent_for_lines(
@@ -1376,7 +1149,7 @@ fn carets_for_multi_click(
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         })?;
-    if run.text.len() != run.geo().len() {
+    if run.text.len() != run.layout.len() {
         return None;
     }
     let bounds = run.bounds;
@@ -1384,7 +1157,7 @@ fn carets_for_multi_click(
         position.x.clamp(bounds.left(), bounds.right()),
         position.y.clamp(bounds.top(), bounds.bottom() - px(1.)),
     );
-    let offset = match run.geo().index_for_position(inside) {
+    let offset = match run.layout.index_for_position(inside) {
         Ok(offset) if inside == position => offset,
         Ok(offset) | Err(offset) => crate::text_boundary::offset_beside_text(&run.text, offset),
     };
@@ -1422,10 +1195,10 @@ fn unit_carets(
     if range.is_empty() {
         return None;
     }
-    let line_height = run.geo().line_height();
+    let line_height = run.layout.line_height();
     Some((
-        caret_line_box(run.geo().position_for_index(range.start)?, line_height),
-        caret_line_box(run.geo().position_for_index(range.end)?, line_height),
+        caret_line_box(run.layout.position_for_index(range.start)?, line_height),
+        caret_line_box(run.layout.position_for_index(range.end)?, line_height),
     ))
 }
 
@@ -1433,6 +1206,14 @@ type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type ClearHandler = Rc<dyn Fn(&mut App)>;
 type CopyCallback = Rc<dyn Fn(&mut App) -> String>;
 type ContentKeyResolver = Rc<dyn Fn(Point<Pixels>, &App) -> Option<TextSelectionContentKey>>;
+
+/// The document a participant that copies through its own callback reads.
+#[derive(Clone)]
+struct ParticipantContent {
+    /// What has to stay alive for the callback to work.
+    owner: Rc<dyn Fn(&App) -> Option<AnyEntity>>,
+    text: Rc<dyn Fn(&App) -> SharedString>,
+}
 
 /// Notifications emitted by a text-selection participant.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1505,6 +1286,7 @@ struct SelectableTextState {
     on_focus: Option<FocusCallback>,
     clear: Option<ClearHandler>,
     copy: Option<CopyCallback>,
+    content: Option<ParticipantContent>,
     content_key_resolver: Option<ContentKeyResolver>,
 }
 
@@ -1522,6 +1304,7 @@ impl SelectableTextState {
             on_focus: None,
             clear: None,
             copy: None,
+            content: None,
             content_key_resolver: None,
         }
     }
@@ -1551,6 +1334,11 @@ impl SelectableTextState {
     fn update_runs(&self, runs: &[TextSelectionRun]) -> TextSelectionProjection {
         *self.runs.borrow_mut() = runs.to_vec();
         let states = project_ranges(self.snapshot, runs);
+        *self.projected_copy_text.borrow_mut() = Some(Self::selected_run_text(runs, &states));
+        states
+    }
+
+    fn selected_run_text(runs: &[TextSelectionRun], states: &TextSelectionProjection) -> String {
         let mut selected_runs = runs
             .iter()
             .zip(states.ranges())
@@ -1568,9 +1356,21 @@ impl SelectableTextState {
             })
             .collect::<Vec<_>>();
         selected_runs.sort_by_key(|(order, index, _)| (*order, *index));
-        *self.projected_copy_text.borrow_mut() =
-            Some(selected_runs.into_iter().map(|(_, _, text)| text).collect());
-        states
+        selected_runs.into_iter().map(|(_, _, text)| text).collect()
+    }
+
+    /// Whether `other` was painted with the text this participant was.
+    fn has_same_text(&self, other: &Self, cx: &App) -> bool {
+        match (&self.content, &other.content) {
+            (Some(content), Some(other)) => (content.text)(cx) == (other.text)(cx),
+            (None, None) => {
+                let (runs, other) = (self.runs.borrow(), other.runs.borrow());
+                runs.iter()
+                    .map(TextSelectionRun::text)
+                    .eq(other.iter().map(TextSelectionRun::text))
+            }
+            _ => false,
+        }
     }
 
     /// Installs the callback which focuses the participant when a drag begins in it.
@@ -1645,6 +1445,17 @@ impl SelectableTextState {
                 .clone()
                 .unwrap_or_else(|| self.fallback_copy_text.clone()),
         })
+    }
+
+    /// [`Self::copy_item`] for a participant scrolled out of view, which does
+    /// not paint again to project a changed selection.
+    fn scrolled_out_copy_item(&self, document_order: u64) -> Option<CopyItem> {
+        let mut item = self.copy_item(document_order)?;
+        if item.callback.is_none() {
+            let runs = self.runs.borrow();
+            item.fallback = Self::selected_run_text(&runs, &project_ranges(self.snapshot, &runs));
+        }
+        Some(item)
     }
 }
 
@@ -1862,6 +1673,22 @@ impl TextSelectionHandle {
         self.0.update(cx, |state, _| state.copy_with(callback));
     }
 
+    /// Describes the document the copy projection reads, so that it can still
+    /// be read, and recognized, while a virtual list does not draw it.
+    pub(crate) fn set_content(
+        &self,
+        owner: impl Fn(&App) -> Option<AnyEntity> + 'static,
+        text: impl Fn(&App) -> SharedString + 'static,
+        cx: &mut App,
+    ) {
+        self.0.update(cx, |state, _| {
+            state.content = Some(ParticipantContent {
+                owner: Rc::new(owner),
+                text: Rc::new(text),
+            })
+        });
+    }
+
     /// Lays out the touch handles at the ends of this participant's
     /// selection, as they were painted last frame, and gives each a hitbox
     /// where the finger takes it. Call during the participant's prepaint;
@@ -1986,6 +1813,15 @@ struct ParticipantRegistration {
     registration: Rc<TextSelectionRegistration>,
     document_order: u64,
     generation: u64,
+    /// Where the participant was when the last frame finished, `None` before
+    /// the end of its first.
+    settled: Option<SettledGeometry>,
+    /// Set once a virtual list stopped drawing the participant because it
+    /// scrolled out of view: see [`scrolled_out`].
+    scrolled_out: Option<ScrolledOut>,
+    /// Whether `document_order` comes from a complete frame.
+    is_ordered: bool,
+    kept: Option<Rc<KeptParticipant>>,
 }
 
 #[derive(Clone)]
@@ -2015,11 +1851,7 @@ impl SelectionEndpoint {
         let participant = self.participant.as_ref()?;
         let registration = participants.get(&participant.entity_id())?;
         participant.upgrade()?;
-        Some(
-            self.point
-                + registration.registration.scroll_offset
-                + registration.registration.bounds.origin,
-        )
+        Some(self.point + registration.registration.scroll_offset + registration.bounds().origin)
     }
 
     fn entity_id(&self) -> Option<EntityId> {
@@ -2117,6 +1949,44 @@ impl TouchSelection {
     }
 }
 
+/// The window selection resolved to the participants it reaches between.
+struct SelectionSpan {
+    snapshot: TextSelectionSnapshot,
+    anchor: SpanEnd,
+    cursor: SpanEnd,
+    containment: Containment,
+}
+
+impl SelectionSpan {
+    /// How much of the participant `id` is selected, `None` when it takes no
+    /// part.
+    fn coverage_of(
+        &self,
+        id: EntityId,
+        registration: &ParticipantRegistration,
+    ) -> Option<TextSelectionCoverage> {
+        let (is_anchor, is_cursor) = (id == self.anchor.id, id == self.cursor.id);
+        if self.anchor.id == self.cursor.id {
+            return is_anchor.then_some(TextSelectionCoverage::Bounded);
+        }
+        if registration.registration.containment != self.containment {
+            return None;
+        }
+        if !is_anchor && !is_cursor {
+            let start = self.anchor.order.min(self.cursor.order);
+            let end = self.anchor.order.max(self.cursor.order);
+            return (start..=end)
+                .contains(&registration.document_order)
+                .then_some(TextSelectionCoverage::Full);
+        }
+        Some(if is_anchor == (self.anchor.order < self.cursor.order) {
+            TextSelectionCoverage::ToEnd
+        } else {
+            TextSelectionCoverage::FromStart
+        })
+    }
+}
+
 /// Automatic order is committed only after all live TextViews have painted.
 /// A partial frame is a subsequence of that order, not a new document.
 #[derive(Default)]
@@ -2153,6 +2023,13 @@ struct WindowSelectionState {
     /// run after the frame, including adapters which registered after paint.
     draw_changed: RefCell<HashMap<EntityId, WeakEntity<SelectableTextState>>>,
     refresh_held_cursor: Cell<bool>,
+    /// When a wheel or a finger last scrolled since the last frame finished.
+    scrolled_at: Cell<Option<Instant>>,
+    /// Whether that scroll led to the frame being drawn.
+    scrolled: Cell<bool>,
+    /// Whether text the drag had not selected left a list, and could not be
+    /// kept out of view. Until the selection is cleared, no row is.
+    drag_lost_row: Cell<bool>,
     touch_edges_moved: Cell<bool>,
     #[cfg(test)]
     snapshot_visits: Cell<usize>,
@@ -2346,6 +2223,7 @@ impl WindowSelectionState {
         self.participants
             .borrow()
             .iter()
+            .filter(|(_, participant)| !participant.is_scrolled_out())
             .filter_map(|(id, participant)| {
                 let registration = &participant.registration;
                 let missed_frame = participant.generation != generation
@@ -2359,16 +2237,21 @@ impl WindowSelectionState {
 
     fn endpoint_departed(&self, stale: &[(EntityId, WeakEntity<SelectableTextState>)]) -> bool {
         stale.iter().any(|(id, _)| {
-            [
-                self.anchor.as_ref(),
-                self.cursor.as_ref(),
-                self.pending_extension_anchor.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(self.unit.iter().flat_map(|unit| [&unit.start, &unit.end]))
-            .any(|endpoint| endpoint.entity_id() == Some(*id))
+            self.endpoints()
+                .any(|endpoint| endpoint.entity_id() == Some(*id))
         })
+    }
+
+    /// The ends of the selection, and those it may still be extended from.
+    fn endpoints(&self) -> impl Iterator<Item = &SelectionEndpoint> {
+        [
+            self.anchor.as_ref(),
+            self.cursor.as_ref(),
+            self.pending_extension_anchor.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.unit.iter().flat_map(|unit| [&unit.start, &unit.end]))
     }
 
     fn remove_stale_participants(
@@ -2393,16 +2276,20 @@ impl WindowSelectionState {
         let mut participants = self.participants.borrow_mut();
         let mut order = self.paint_order.borrow_mut();
         let complete = participants.values().all(|participant| {
-            !participant.registration.paint_order || participant.generation == generation
+            participant.is_scrolled_out()
+                || !participant.registration.paint_order
+                || participant.generation == generation
         });
         let refresh = if complete {
             let mut next = 0;
-            for id in order.painted.drain(..) {
+            let painted = std::mem::take(&mut order.painted);
+            for id in Self::with_scrolled_out(painted, &participants) {
                 if let Some(participant) = participants.get_mut(&id)
                     && participant.registration.paint_order
                 {
                     next += 1;
                     participant.document_order = next;
+                    participant.is_ordered = true;
                 }
             }
             order.next = next;
@@ -2415,6 +2302,9 @@ impl WindowSelectionState {
             order.painted.clear();
             refresh
         };
+        participants
+            .values_mut()
+            .for_each(ParticipantRegistration::settle);
         order.last = None;
         self.finish_frame_scheduled.set(false);
         self.layer_painted.set(false);
@@ -2447,6 +2337,8 @@ impl WindowSelectionState {
     ) {
         let mut participants = self.participants.borrow_mut();
         let previous = participants.get(&selection.entity_id());
+        let settled = previous.and_then(|previous| previous.settled);
+        let is_ordered = previous.is_some_and(|previous| previous.is_ordered);
         if self.is_selecting
             && registration.self_scroll
             && self.anchor.as_ref().and_then(SelectionEndpoint::entity_id)
@@ -2511,6 +2403,10 @@ impl WindowSelectionState {
                 registration: Rc::new(registration),
                 document_order,
                 generation,
+                settled,
+                scrolled_out: None,
+                is_ordered,
+                kept: None,
             },
         );
     }
@@ -2574,13 +2470,22 @@ impl WindowSelectionState {
         if self.touch.reset() {
             self.touch_changed(cx);
         }
+        self.clear_participants(cx)
+    }
+
+    /// Clears the selection of every participant, forgetting those only it
+    /// kept.
+    fn clear_participants(&mut self, cx: &mut App) -> Vec<ClearHandler> {
         self.prune_dead_participants();
-        self.participants
+        let handlers = self
+            .participants
             .borrow()
             .values()
             .filter_map(|registration| registration.participant.upgrade())
             .filter_map(|participant| participant.update(cx, |state, cx| state.clear_state(cx)))
-            .collect()
+            .collect();
+        self.drop_scrolled_out();
+        handlers
     }
 
     /// Tells whoever draws the handles and the menu that they changed.
@@ -2622,7 +2527,12 @@ impl WindowSelectionState {
             .values()
             .filter_map(|registration| {
                 let participant = registration.participant.upgrade()?;
-                participant.read(cx).copy_item(registration.document_order)
+                let participant = participant.read(cx);
+                if registration.is_scrolled_out() {
+                    participant.scrolled_out_copy_item(registration.document_order)
+                } else {
+                    participant.copy_item(registration.document_order)
+                }
             })
             .collect()
     }
@@ -2671,13 +2581,11 @@ impl WindowSelectionState {
         let cursor_endpoint = self.cursor.as_ref()?;
         let anchor = anchor_endpoint.resolve(&self.participants.borrow())?;
         let cursor = cursor_endpoint.resolve(&self.participants.borrow())?;
+        let (anchor, cursor) = self.hold_out_of_view_ends(anchor, cursor);
         (anchor != cursor).then(|| {
-            let mut snapshot =
-                TextSelectionSnapshot::new(anchor_endpoint.snapshot(), cursor_endpoint.snapshot())
-                    .with_selecting(self.is_selecting)
-                    .with_window_points(Some(TextSelectionWindowPoints { anchor, cursor }));
-            snapshot.select_all = self.touch_select_all;
-            snapshot
+            TextSelectionSnapshot::new(anchor_endpoint.snapshot(), cursor_endpoint.snapshot())
+                .with_selecting(self.is_selecting)
+                .with_window_points(Some(TextSelectionWindowPoints { anchor, cursor }))
         })
     }
 
@@ -2704,14 +2612,7 @@ impl WindowSelectionState {
         if self.touch.reset() {
             self.touch_changed(cx);
         }
-        self.prune_dead_participants();
-        let handlers = self
-            .participants
-            .borrow()
-            .values()
-            .filter_map(|registration| registration.participant.upgrade())
-            .filter_map(|participant| participant.update(cx, |state, cx| state.clear_state(cx)))
-            .collect();
+        let handlers = self.clear_participants(cx);
         self.pending_extension_anchor = pending_extension_anchor;
         handlers
     }
@@ -2738,8 +2639,14 @@ impl WindowSelectionState {
             let Some((edge_start, edge_end)) = geometry.selection_edges else {
                 continue;
             };
+            let (edge_start, edge_end) = (
+                edge_start + registration.offset(),
+                edge_end + registration.offset(),
+            );
             let order = registration.document_order;
             let viewport = geometry.hitbox.bounds;
+            let caret_in_view =
+                |edge, viewport| !registration.is_scrolled_out() && caret_in_view(edge, viewport);
             if start.is_none_or(|(best, ..)| order < best) {
                 start = Some((order, edge_start, caret_in_view(edge_start, viewport)));
             }
@@ -2897,8 +2804,8 @@ impl WindowSelectionState {
                 return;
             };
             let (Some(start), Some(end)) = (
-                first.geo().position_for_index(0),
-                last.geo().position_for_index(last.text.len()),
+                first.layout.position_for_index(0),
+                last.layout.position_for_index(last.text.len()),
             ) else {
                 return;
             };
@@ -2906,8 +2813,8 @@ impl WindowSelectionState {
             // land on text.
             let inset = px(1.);
             (
-                point(start.x + inset, start.y + first.geo().line_height() / 2.),
-                point(end.x - inset, end.y + last.geo().line_height() / 2.),
+                point(start.x + inset, start.y + first.layout.line_height() / 2.),
+                point(end.x - inset, end.y + last.layout.line_height() / 2.),
             )
         };
         let content_key_resolver = participant.read(cx).content_key_resolver.clone();
@@ -2951,8 +2858,16 @@ impl WindowSelectionState {
         let Some(snapshot) = self.touch_selection() else {
             return;
         };
+        // The held end cannot be hit out of view: it stays as it is, with the
+        // rows from there on.
+        let held_out_of_view = self.scrolled_out_end(edge.opposite());
+        let scrolled_out = held_out_of_view
+            .is_some()
+            .then(|| self.scrolled_out_participants())
+            .unwrap_or_default();
         let handlers = self.prepare_for_mouse_down(false, cx);
         dispatch_clear_handlers(handlers, cx);
+        self.participants.get_mut().extend(scrolled_out);
         let held = snapshot.edge(edge.opposite());
         // Just inside the held end, so the anchor lands on the character it
         // marks rather than on the boundary between two participants.
@@ -2961,7 +2876,8 @@ impl WindowSelectionState {
             SelectionEdge::Start => point(held.left() - nudge, held.center().y),
             SelectionEdge::End => point(held.left() + nudge, held.center().y),
         };
-        let anchor = self.endpoint(anchor_point, None, None, cx);
+        let anchor =
+            held_out_of_view.unwrap_or_else(|| self.endpoint(anchor_point, None, None, cx));
         let drag = EdgeDrag::begin(edge, snapshot.edge(edge), finger);
         let containment = self.containment_of(&anchor);
         let cursor = self.endpoint(
@@ -3186,12 +3102,12 @@ impl WindowSelectionState {
         let participant = endpoint.participant.as_ref()?.upgrade()?;
         let runs = participant.read(cx).runs.borrow();
         let run = runs.iter().find(|run| run.bounds.contains(&position))?;
-        if run.text.len() != run.geo().len() {
+        if run.text.len() != run.layout.len() {
             return None;
         }
         // Past the end of a row, the pointer takes the character closest to it.
         let offset = run
-            .geo()
+            .layout
             .index_for_position(position)
             .unwrap_or_else(|closest| closest);
         let (start, end) = unit_carets(run, offset, click_count)?;
@@ -3311,6 +3227,7 @@ impl WindowSelectionState {
 
         for registration in self.participants.borrow().values() {
             if registration.registration.scope != self.active_scope
+                || registration.is_scrolled_out()
                 || within.is_some_and(|within| registration.registration.containment != *within)
                 || registration.participant.upgrade().is_none()
             {
@@ -3396,90 +3313,77 @@ impl WindowSelectionState {
             self.draw_changed.get_mut().remove(&participant.entity_id());
             participant.update(cx, |state, cx| state.set_snapshot(snapshot, cx));
         }
+        self.keep_selected_participants(cx);
     }
 
     fn participant_snapshot(&self, id: EntityId) -> Option<TextSelectionSnapshot> {
+        let span = self.span()?;
+        self.snapshot_in(&span, id, self.participants.borrow().get(&id)?)
+    }
+
+    /// What of `span` the participant `id` takes part in.
+    fn snapshot_in(
+        &self,
+        span: &SelectionSpan,
+        id: EntityId,
+        registration: &ParticipantRegistration,
+    ) -> Option<TextSelectionSnapshot> {
         #[cfg(test)]
         self.snapshot_visits.set(self.snapshot_visits.get() + 1);
 
-        let participants = self.participants.borrow();
-        let registration = participants.get(&id)?;
-        (registration.registration.scope == self.active_scope
-            && self.participates(id, registration)
-            && self.single_participant().is_none_or(|single| single == id))
-        .then(|| self.snapshot())
-        .flatten()
-        .map(|mut snapshot| {
-            snapshot.coverage = self.coverage_for(id);
-            snapshot
-        })
+        if registration.registration.scope != self.active_scope {
+            return None;
+        }
+        let coverage = span.coverage_of(id, registration)?;
+        let mut snapshot = span.snapshot;
+        snapshot.coverage = coverage;
+        if registration.is_scrolled_out() {
+            span.project_out_of_view(id, registration, &mut snapshot);
+        }
+        Some(snapshot)
     }
 
     fn changed_snapshots(
         &self,
         cx: &App,
     ) -> Vec<(Entity<SelectableTextState>, Option<TextSelectionSnapshot>)> {
+        let span = self.span();
         self.participants
             .borrow()
             .iter()
             .filter_map(|(id, registration)| {
                 let participant = registration.participant.upgrade()?;
-                let snapshot = self.participant_snapshot(*id);
+                let snapshot = span
+                    .as_ref()
+                    .and_then(|span| self.snapshot_in(span, *id, registration));
                 (participant.read(cx).snapshot != snapshot).then_some((participant, snapshot))
             })
             .collect()
     }
 
-    fn coverage_for(&self, id: EntityId) -> TextSelectionCoverage {
-        let Some(anchor) = self.anchor.as_ref().and_then(SelectionEndpoint::entity_id) else {
-            return TextSelectionCoverage::Bounded;
+    /// The selection with the participants at its ends, the same for every
+    /// participant in it.
+    fn span(&self) -> Option<SelectionSpan> {
+        let snapshot = self.snapshot()?;
+        let participants = self.participants.borrow();
+        let end = |endpoint: &Option<SelectionEndpoint>| {
+            let endpoint = endpoint.as_ref()?;
+            let id = endpoint.entity_id()?;
+            let point = endpoint.resolve(&participants)?;
+            Some(SpanEnd::new(id, endpoint, point, participants.get(&id)?))
         };
-        let Some(cursor) = self.cursor.as_ref().and_then(SelectionEndpoint::entity_id) else {
-            return TextSelectionCoverage::Bounded;
-        };
-        if anchor == cursor {
-            return TextSelectionCoverage::Bounded;
-        }
-        let anchor_order = self.participants.borrow()[&anchor].document_order;
-        let cursor_order = self.participants.borrow()[&cursor].document_order;
-        if id != anchor && id != cursor {
-            TextSelectionCoverage::Full
-        } else if (id == anchor) == (anchor_order < cursor_order) {
-            TextSelectionCoverage::ToEnd
-        } else {
-            TextSelectionCoverage::FromStart
-        }
-    }
-
-    fn single_participant(&self) -> Option<EntityId> {
-        let anchor = self.anchor.as_ref()?.entity_id()?;
-        let cursor = self.cursor.as_ref()?.entity_id()?;
-        (anchor == cursor).then_some(anchor)
-    }
-
-    fn participates(&self, id: EntityId, registration: &ParticipantRegistration) -> bool {
-        let Some(anchor) = self.anchor.as_ref().and_then(SelectionEndpoint::entity_id) else {
-            return false;
-        };
-        let Some(cursor) = self.cursor.as_ref().and_then(SelectionEndpoint::entity_id) else {
-            return false;
-        };
-        let Some(anchor_registration) = self.participants.borrow().get(&anchor).cloned() else {
-            return false;
-        };
-        let Some(cursor_registration) = self.participants.borrow().get(&cursor).cloned() else {
-            return false;
-        };
-        if registration.registration.containment != anchor_registration.registration.containment {
-            return false;
-        }
-        let start = anchor_registration
-            .document_order
-            .min(cursor_registration.document_order);
-        let end = anchor_registration
-            .document_order
-            .max(cursor_registration.document_order);
-        (start..=end).contains(&registration.document_order) || id == anchor || id == cursor
+        let anchor = end(&self.anchor)?;
+        let containment = participants
+            .get(&anchor.id)?
+            .registration
+            .containment
+            .clone();
+        Some(SelectionSpan {
+            snapshot,
+            anchor,
+            cursor: end(&self.cursor)?,
+            containment,
+        })
     }
 
     fn update_auto_scroll(
@@ -3537,7 +3441,14 @@ impl WindowSelectionState {
             const STALLED_TICKS: u8 = 3;
             let geometry = state
                 .anchor_registration()
-                .map(|(_, registration)| (registration.bounds, registration.scroll_offset));
+                .map(|(participant, registration)| {
+                    let bounds = state
+                        .participants
+                        .borrow()
+                        .get(&participant.entity_id())
+                        .map_or(registration.bounds, ParticipantRegistration::bounds);
+                    (bounds, registration.scroll_offset)
+                });
             let (last, stalled) = &mut state.auto_scroll_stall;
             if *last == geometry {
                 *stalled = stalled.saturating_add(1);
@@ -3586,12 +3497,12 @@ impl WindowSelectionState {
             {
                 continue;
             }
-            let mask = registration.hitbox.content_mask.bounds;
-            if registration.bounds.top() < mask.top() && mask.top() <= anchor_mask.top() {
+            let mask = participant.viewport();
+            let bounds = participant.bounds();
+            if bounds.top() < mask.top() && mask.top() <= anchor_mask.top() {
                 top = Some(top.map_or(mask.top(), |top| top.max(mask.top())));
             }
-            if registration.bounds.bottom() > mask.bottom() && mask.bottom() >= anchor_mask.bottom()
-            {
+            if bounds.bottom() > mask.bottom() && mask.bottom() >= anchor_mask.bottom() {
                 bottom = Some(bottom.map_or(mask.bottom(), |bottom| bottom.min(mask.bottom())));
             }
         }
@@ -4298,6 +4209,7 @@ impl Element for TextSelectionLayer {
     ) -> Self::PrepaintState {
         GlobalState::init(cx);
         let state = retain_text_selection_state(global_id, window, cx);
+        state.read(cx).note_scroll_frame(cx);
         state.read(cx).layer_painted.set(true);
         // The handles and the menu register again as they paint this frame.
         if state.read(cx).touch.painted_any() {
@@ -4381,14 +4293,18 @@ fn schedule_selection_frame(
             let Some(state) = state.upgrade() else {
                 return;
             };
-            let stale = state
+            let mut stale = state
                 .read(cx)
                 .stale_participants(state.read(cx).layer_painted.get());
+            let followed = state.read(cx).follow_scrolled_out(&mut stale, cx);
             // Retiring an endpoint is a real selection change. Ordinary
             // frame publication does not write the shared window entity.
-            let mut handlers = if state.read(cx).endpoint_departed(&stale) {
+            let mut handlers = if followed.lost || state.read(cx).endpoint_departed(&stale) {
                 state.update(cx, |state, cx| state.clear_state(cx))
             } else {
+                if !followed.returned.is_empty() {
+                    state.update(cx, |state, cx| state.adopt_returned(followed.returned, cx));
+                }
                 Vec::new()
             };
             let departed = state.read(cx).remove_stale_participants(stale);
@@ -4415,6 +4331,7 @@ fn schedule_selection_frame(
                     cx.emit(TextSelectionEvent::SelectionChanged(snapshot));
                 });
             }
+            state.read(cx).keep_selected_participants(cx);
             dispatch_clear_handlers(handlers, cx);
             if refresh_order {
                 // GPUI does not expose the position of a replayed subtree in
@@ -4684,6 +4601,17 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
         // stretched past its end swallows the whole stream, the lift
         // included, and the menu would never come back.
         if phase.capture() {
+            let moves = match event.delta {
+                ScrollDelta::Pixels(delta) => delta != Point::default(),
+                ScrollDelta::Lines(delta) => delta != Point::default(),
+                // GPUI Fast adds other units.
+                #[allow(unreachable_patterns)]
+                _ => true,
+            };
+            if moves {
+                let now = cx.background_executor().now();
+                state.read(cx).scrolled_at.set(Some(now));
+            }
             if state.read(cx).touch.active {
                 state.update(cx, |state, cx| {
                     state.edit_menu_on_scroll(event.touch_phase, cx)
@@ -4741,7 +4669,6 @@ mod tests {
         IntoElement, ParentElement as _, Render, SharedString, Styled as _, StyledText,
         TestAppContext, TextLayout, Window, div, point, prelude::FluentBuilder as _, px, size,
     };
-    use std::slice::from_ref;
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -4942,7 +4869,7 @@ mod tests {
                     Hitbox {
                         id: HitboxId::placeholder(),
                         bounds,
-                        content_mask: ContentMask::rect(bounds),
+                        content_mask: ContentMask { bounds },
                         behavior: HitboxBehavior::Normal,
                     },
                     bounds,
@@ -5101,7 +5028,7 @@ mod tests {
         let hitbox = Hitbox {
             id: HitboxId::placeholder(),
             bounds,
-            content_mask: ContentMask::rect(bounds),
+            content_mask: ContentMask { bounds },
             behavior: HitboxBehavior::Normal,
         };
         let scope = TextSelectionScopeId::from_raw(7);
@@ -6167,7 +6094,7 @@ mod tests {
                             Hitbox {
                                 id: HitboxId::placeholder(),
                                 bounds: collapsed,
-                                content_mask: ContentMask::rect(collapsed),
+                                content_mask: ContentMask { bounds: collapsed },
                                 behavior: HitboxBehavior::Normal,
                             },
                             collapsed,
@@ -6193,7 +6120,7 @@ mod tests {
                 Hitbox {
                     id: HitboxId::placeholder(),
                     bounds,
-                    content_mask: ContentMask::rect(mask),
+                    content_mask: ContentMask { bounds: mask },
                     behavior: HitboxBehavior::Normal,
                 },
                 bounds,
@@ -6391,7 +6318,7 @@ mod tests {
             let hitbox = Hitbox {
                 id: HitboxId::placeholder(),
                 bounds,
-                content_mask: ContentMask::rect(bounds),
+                content_mask: ContentMask { bounds },
                 behavior: HitboxBehavior::Normal,
             };
             selection.register(
@@ -7732,89 +7659,5 @@ mod tests {
             });
         }
         assert_eq!(renders.get(), rendered, "the text view was built again");
-    }
-
-    /// Whether `range` starts and ends between visible characters.
-    fn whole(text: &str, range: &Range<usize>) -> bool {
-        let starts = text
-            .grapheme_indices(true)
-            .map(|(at, _)| at)
-            .chain([text.len()])
-            .collect::<Vec<_>>();
-        starts.contains(&range.start) && starts.contains(&range.end)
-    }
-
-    /// QUILL: a drag into the third of three flags, however far, takes it
-    /// whole or not at all (Quill issue #1705: two flags and a lone letter).
-    #[gpui::test]
-    fn a_drag_into_a_flag_never_takes_half_of_it(cx: &mut TestAppContext) {
-        const FLAGS: &str = "\u{1f1e6}\u{1f1f1}\u{1f1e6}\u{1f1f4}\u{1f1e6}\u{1f1f6}";
-        let (text, layout) = laid_out_runs(&[FLAGS], cx).remove(0);
-        let run = TextSelectionRun::new(text.clone(), layout.clone(), layout.bounds());
-        let y = layout.bounds().top() + layout.line_height().half();
-        let from = point(layout.bounds().left(), y);
-        let right = f32::from(layout.position_for_index(text.len()).unwrap().x);
-        let mut x = f32::from(from.x) + 1.;
-        while x <= right + 1. {
-            if let Some(range) = selection_range_for_run(&run, from, point(px(x), y)) {
-                assert!(whole(&text, &range), "{range:?} at {x}");
-            }
-            x += 1.;
-        }
-        let all = selection_range_for_run(&run, from, point(px(right), y));
-        assert_eq!(all, Some(0..text.len()));
-    }
-
-    /// QUILL: drags both ways and double and triple clicks, over every kind
-    /// of visible character made of more than one code point, on both
-    /// paths: the glyph walk and a run with its own geometry.
-    #[gpui::test]
-    fn no_gesture_cuts_a_visible_character(cx: &mut TestAppContext) {
-        const TEXTS: &[&str] = &[
-            // Flags, a subdivision flag, a skin tone, a family, a keycap.
-            "a\u{1f1e6}\u{1f1f6}b",
-            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}x",
-            "\u{1f44b}\u{1f3fd}ok",
-            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}!",
-            "1\u{fe0f}\u{20e3}2",
-            // Combining marks, in left-to-right and right-to-left text.
-            "e\u{301}a\u{308}",
-            "\u{5e9}\u{5b8}\u{5dc}\u{5d5}\u{5b9} \u{1f1ee}\u{1f1f1}",
-        ];
-        for text in TEXTS {
-            let (text, layout) = laid_out_runs(&[text], cx).remove(0);
-            let plain = TextSelectionRun::new(text.clone(), layout.clone(), layout.bounds());
-            let own = TextSelectionRun::with_geometry(
-                text.clone(),
-                Rc::new(layout.clone()),
-                layout.bounds(),
-            );
-            let y = layout.bounds().top() + layout.line_height().half();
-            let left = f32::from(layout.bounds().left());
-            let right = f32::from(layout.position_for_index(text.len()).unwrap().x);
-            let steps = (0..=40).map(|i| px(left + (right - left) * i as f32 / 40.));
-            for run in [&plain, &own] {
-                for from in steps.clone() {
-                    for to in steps.clone() {
-                        let range = selection_range_for_run(run, point(from, y), point(to, y));
-                        if let Some(range) = range {
-                            assert!(whole(&text, &range), "{text:?} {range:?}");
-                        }
-                    }
-                    for clicks in [2, 3] {
-                        let Some((a, b)) =
-                            carets_for_multi_click(from_ref(run), point(from, y), clicks)
-                        else {
-                            continue;
-                        };
-                        let range =
-                            selection_range_for_run(run, point(a.left(), y), point(b.left(), y));
-                        if let Some(range) = range {
-                            assert!(whole(&text, &range), "{text:?} {clicks} {range:?}");
-                        }
-                    }
-                }
-            }
-        }
     }
 }
