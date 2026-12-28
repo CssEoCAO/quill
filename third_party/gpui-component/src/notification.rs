@@ -458,9 +458,19 @@ impl Render for Notification {
         let closing = transition_status == ToastTransitionStatus::Ending;
         let icon = self.shown_icon(cx);
         let placement = self.placement.unwrap_or(cx.theme().notification.placement);
+        // QUILL (glass effects): glass replaces the card's fill, border and
+        // shadow; the lens draws its own rim and shadow.
+        let glass = crate::popover_glass::popover_glass(
+            crate::popover_glass::PopoverGlassSurface::Toast,
+            cx,
+        );
         // The animation sets the shadow after the caller's style, so it fades
         // the caller's own shadow when there is one.
-        let shadow = self.style.box_shadow.clone().unwrap_or_else(toast_shadow);
+        let shadow = match (&self.style.box_shadow, &glass) {
+            (Some(own), _) => Some(own.clone()),
+            (None, None) => Some(toast_shadow()),
+            (None, Some(_)) => None,
+        };
 
         BaseToast::new("notification")
             .transition_status(transition_status)
@@ -470,10 +480,14 @@ impl Render for Notification {
             .occlude()
             .relative()
             .w_full()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().tokens.popover)
             .rounded(cx.theme().radius_lg)
+            .map(|this| match glass {
+                Some(lens) => this.backdrop_glass(Some(lens)),
+                None => this
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().tokens.popover),
+            })
             .py_3p5()
             .px_4()
             .gap_3()
@@ -558,7 +572,9 @@ impl Render for Notification {
                         let opacity = 1. - delta;
                         let that = this
                             .opacity(opacity)
-                            .shadow(faded_shadow(&shadow, opacity.powi(3)));
+                            .when_some(shadow.as_deref(), |this, shadow| {
+                                this.shadow(faded_shadow(shadow, opacity.powi(3)))
+                            });
                         let y_offset = match placement {
                             Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
                                 -delta * NOTIFICATION_TRANSITION_OFFSET
@@ -589,7 +605,9 @@ impl Render for Notification {
                         // shadow outright past a threshold, which popped.
                         this.top(px(0.) + y_offset)
                             .opacity(opacity)
-                            .shadow(faded_shadow(&shadow, opacity.powi(3)))
+                            .when_some(shadow.as_deref(), |this, shadow| {
+                                this.shadow(faded_shadow(shadow, opacity.powi(3)))
+                            })
                     }
                 },
             )

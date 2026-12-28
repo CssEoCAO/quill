@@ -74,7 +74,7 @@ impl RenderOnce for RenamePopover {
                 div()
                     .flex()
                     .child(
-                        editor_popover("rename-popover", cx).test_support().child(
+                        editor_popover("rename-popover", window, cx).test_support().child(
                             v_flex()
                                 .gap_1()
                                 .when_some(input.as_ref(), |this, input| {

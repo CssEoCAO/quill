@@ -59,7 +59,7 @@ impl Kbd {
 
     /// The text this tag shows: its label, or its keystrokes formatted for the
     /// given runtime operating system and separated by a space.
-    fn text(&self, os: OperatingSystem) -> SharedString {
+    pub(crate) fn text(&self, os: OperatingSystem) -> SharedString {
         if let Some(label) = &self.label {
             return label.clone();
         }

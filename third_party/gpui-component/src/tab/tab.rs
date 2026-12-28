@@ -2,7 +2,9 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use crate::animation::{Lerp, ease_in_out_cubic};
 use crate::styled::{DISABLED_OPACITY, disabled_on_fill};
-use crate::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, StyledExt, h_flex};
+use crate::{
+    ActiveTheme, ElementExt as _, Icon, IconName, Selectable, Sizable, Size, StyledExt, h_flex,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Background, Bounds, ClickEvent, Edges,
@@ -55,6 +57,18 @@ impl FolderTabMetrics {
     }
 }
 
+/// QUILL: sizes of a bar's tabs, in place of those of its variant and size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TabMetrics {
+    /// Height of a tab; the variant's own when `None`.
+    pub height: Option<Pixels>,
+    pub text_size: Option<Pixels>,
+    pub text_weight: Option<gpui::FontWeight>,
+}
+
+/// QUILL: receives the window bounds of a tab's label.
+pub(super) type LabelBounds = Rc<dyn Fn(gpui::Bounds<Pixels>, &mut Window, &mut App)>;
+
 /// Tab variants.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq, Hash)]
 pub enum TabVariant {
@@ -69,6 +83,9 @@ pub enum TabVariant {
     /// into the content below it.
     Folder,
 }
+
+/// QUILL: between a pill tab's icon, label and counter.
+const PILL_PART_GAP: Pixels = px(6.);
 
 impl TabVariant {
     fn height(&self, size: Size) -> Rems {
@@ -384,15 +401,26 @@ impl TabVariant {
         }
     }
 
-    pub(super) fn inner_radius(&self, size: Size, cx: &App) -> Pixels {
+    /// QUILL: how far inside a segmented bar's edge its selected pill sits,
+    /// on every side: the bar's horizontal padding, and half of what the
+    /// pill's height leaves of the bar's.
+    pub(super) fn segment_inset(size: Size) -> Pixels {
+        match size {
+            Size::XSmall => px(2.),
+            Size::Small => px(3.),
+            _ => px(4.),
+        }
+    }
+
+    /// The radius of a segmented bar's pill (its selection and hover),
+    /// concentric with the bar's `bar_radius`: that radius less the inset
+    /// the pill sits at (`concentric_radius`). Other variants draw none.
+    pub(super) fn inner_radius(&self, size: Size, bar_radius: Pixels) -> Pixels {
         match self {
-            // The inset the active pill sits at, taken off the bar's own radius
-            // so the two curves stay concentric. Floored at zero: a square bar
-            // has nothing to inset from.
-            TabVariant::Segmented => match size {
-                Size::Large => (self.tab_bar_radius(size, cx) - px(3.)).max(px(0.)),
-                _ => (self.tab_bar_radius(size, cx) - px(2.)).max(px(0.)),
-            },
+            TabVariant::Segmented => crate::popover_shape::concentric_radius(
+                bar_radius,
+                Self::segment_inset(size),
+            ),
             _ => px(0.),
         }
     }
@@ -517,6 +545,10 @@ pub struct Tab {
     variant: TabVariant,
     pub(super) size: Size,
     pub(super) disabled: bool,
+    /// QUILL: whether `TabBar::on_reorder` allows dragging or dropping on this
+    /// tab (default `true`). Fixed/pinned tabs set this to `false` so they
+    /// stay clickable without starting a drag or drawing a drop indicator.
+    pub(super) reorderable: bool,
     pub(super) selected: bool,
     pub(super) indicator_active: bool,
     pub(super) indicator_ready: bool,
@@ -524,6 +556,17 @@ pub struct Tab {
     /// tab switch. Used to key the selected tab's text color fade so it
     /// restarts in sync with the indicator slide.
     pub(super) indicator_epoch: u64,
+    /// QUILL (glass effects): the bar draws its sliding selection as glass,
+    /// so the selected label keeps the theme's text colour.
+    pub(super) glass_selection: bool,
+    /// QUILL: the corner radius of the [`super::TabBar`] holding this tab,
+    /// when the bar was given its own (`TabBar::bar_radius`); the segmented
+    /// pill keeps concentric with it.
+    pub(super) bar_radius: Option<Pixels>,
+    /// QUILL: the bar's solid segmented selection fill
+    /// ([`super::TabBar::selection_fill`]), for the selected tab's own
+    /// pill before the bar's indicator is ready.
+    pub(super) selection_fill: Option<Hsla>,
     /// Whether a [`TabVariant::Folder`] tab draws the divider after it.
     pub(super) separator: bool,
     /// Whether the [`super::TabBar`] reports the pointer over this tab. Kept
@@ -535,6 +578,10 @@ pub struct Tab {
     pub(super) fill_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
     drop_line: Option<AnyElement>,
     pub(super) max_width: Option<Pixels>,
+    /// QUILL: sizes in place of the variant's ([`super::TabBar::metrics`]).
+    pub(super) metrics: Option<TabMetrics>,
+    /// QUILL: where the label was laid out.
+    pub(super) on_label_bounds: Option<LabelBounds>,
     pub(super) on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -580,10 +627,14 @@ impl Default for Tab {
             tab_bar_prefix: None,
             children: Vec::new(),
             disabled: false,
+            reorderable: true,
             selected: false,
             indicator_active: false,
             indicator_ready: true,
             indicator_epoch: 0,
+            glass_selection: false,
+            bar_radius: None,
+            selection_fill: None,
             separator: false,
             hovered: false,
             fill_bounds: None,
@@ -593,6 +644,8 @@ impl Default for Tab {
             variant: TabVariant::default(),
             size: Size::default(),
             max_width: None,
+            metrics: None,
+            on_label_bounds: None,
             on_click: None,
         }
     }
@@ -687,6 +740,14 @@ impl Tab {
     /// Set disabled state to the tab, default false.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// QUILL: set whether this tab participates in [`super::TabBar::on_reorder`]
+    /// drag-and-drop (default `true`). Non-reorderable tabs stay clickable and
+    /// accessible, but never start a drag or act as a drop target.
+    pub fn reorderable(mut self, reorderable: bool) -> Self {
+        self.reorderable = reorderable;
         self
     }
 
@@ -809,7 +870,7 @@ impl Sizable for Tab {
 }
 
 impl RenderOnce for Tab {
-    fn render(mut self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let corners = self.caller_corners();
         // Segmented marks the selected tab with its inner box, so a caller's
         // radius rounds that box too.
@@ -824,6 +885,10 @@ impl RenderOnce for Tab {
         let mut hover_style = self.variant.hovered(self.selected, cx);
         if self.disabled {
             hover_style = self.variant.disabled(self.selected, cx);
+        }
+        // QUILL (glass effects): a glass pill is clear, not the accent fill.
+        if self.glass_selection && self.variant == TabVariant::Pill {
+            selected_style.fg = cx.theme().foreground;
         }
         let tab_bar_prefix = self.tab_bar_prefix.unwrap_or_default();
         if !tab_bar_prefix {
@@ -865,11 +930,35 @@ impl RenderOnce for Tab {
             &normal_style
         };
         let radius = self.variant.radius(self.size, cx);
-        let inner_radius = self.variant.inner_radius(self.size, cx);
+        let bar_radius = self
+            .bar_radius
+            .unwrap_or_else(|| self.variant.tab_bar_radius(self.size, cx));
+        let inner_radius = self.variant.inner_radius(self.size, bar_radius);
         let inner_paddings = self.variant.inner_paddings(self.size);
+        // QUILL (Pill with a prefix or suffix): the pill pads its whole
+        // content, so an icon or a counter sits inside the capsule with the
+        // label rather than on its rounded end.
+        let pill_parts = self.variant == TabVariant::Pill
+            && self.icon.is_none()
+            && (self.prefix.is_some() || self.suffix.is_some());
+        let inner_paddings = match pill_parts {
+            true => Edges::default(),
+            false => inner_paddings,
+        };
+        let pill_padding = self.variant.inner_paddings(self.size).left;
         let inner_margins = self.variant.inner_margins(self.size);
         let inner_height = self.variant.inner_height(self.size);
         let height = self.variant.height(self.size);
+        // QUILL: a bar's own height goes to the room for the label.
+        let metrics_own = self.metrics.unwrap_or_default();
+        let (inner_height, height) = match metrics_own.height {
+            Some(own) => {
+                let own = rems(own / window.rem_size());
+                (rems((inner_height.0 + own.0 - height.0).max(0.)), own)
+            }
+            None => (inner_height, height),
+        };
+        let on_label_bounds = self.on_label_bounds.take();
         let aria_label = self.a11y_label();
         let folder = self.variant == TabVariant::Folder;
         let metrics = FolderTabMetrics::new(self.size, cx);
@@ -894,7 +983,9 @@ impl RenderOnce for Tab {
             self.variant == TabVariant::Segmented && self.indicator_active;
         let has_inline_inner_bg =
             self.selected && segmented_indicator_active && !self.indicator_ready;
-        let inline_inner_bg = tab_style.inner_bg;
+        let inline_inner_bg = self
+            .selection_fill
+            .map_or(tab_style.inner_bg, Background::from);
         let (inner_bg, hover_inner_bg) = if segmented_indicator_active && self.indicator_ready {
             (cx.theme().transparent.into(), cx.theme().transparent.into())
         } else if has_inline_inner_bg {
@@ -957,6 +1048,11 @@ impl RenderOnce for Tab {
                                 .min_w_0()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
+                                .when_some(on_label_bounds, |this, report| {
+                                    this.on_prepaint(move |bounds, window, cx| {
+                                        report(bounds, window, cx)
+                                    })
+                                })
                                 .child(label),
                         ),
                         (Some(label), None) => this.child(label),
@@ -1034,13 +1130,20 @@ impl RenderOnce for Tab {
                 Some(max_width) => this.flex_nowrap().max_w(max_width),
                 None => this.flex_wrap(),
             })
-            .gap_1()
+            .map(|this| match pill_parts {
+                true => this.gap(PILL_PART_GAP).px(pill_padding),
+                false => this.gap_1(),
+            })
             .items_center()
             .flex_shrink_0()
             .h(height)
             // A folder tab's curves reach past its bounds.
             .when(!folder, |this| this.overflow_hidden())
             .map(|this| tab_text_size(this, self.size))
+            .when_some(metrics_own.text_size, |this, size| this.text_size(size))
+            .when_some(metrics_own.text_weight, |this, weight| {
+                this.font_weight(weight)
+            })
             .rounded(radius)
             // The focus ring follows the top of the folder shape.
             .when(folder, |this| this.rounded_t(metrics.radius))

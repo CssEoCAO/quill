@@ -22,13 +22,16 @@ use std::{
 mod color;
 mod mono_font;
 mod motion;
+mod part_shape;
 mod registry;
 mod schema;
 mod system_font;
 mod theme_color;
 
 pub use color::*;
+pub use mono_font::{installed_font_names, prefetch_installed_font_names};
 pub use motion::*;
+pub use part_shape::*;
 pub use registry::*;
 pub use schema::*;
 pub use theme_color::*;
@@ -56,6 +59,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_title_bar_height() -> Pixels {
+    crate::TITLE_BAR_HEIGHT
+}
+
 /// The radius that rounds a shape as far as its own size allows, giving a
 /// circle or a pill. Any value past half the shorter side is clamped by the
 /// renderer, so this is simply "as round as it goes".
@@ -77,6 +84,10 @@ const PLOT_APPEAR: Duration = Duration::from_millis(1000);
 fn plot_appear_easing(t: f32) -> f32 {
     1. - (1. - t).powi(4)
 }
+
+/// QUILL: how much wider a thumb of the app's own width is under the pointer,
+/// as the kit's own grows from 6 to 8.
+const SCROLLBAR_THUMB_GROWS: Pixels = px(2.);
 
 /// How long the scrollbar stays visible after the last scroll, drag, or hover.
 const SCROLLBAR_IDLE: Duration = Duration::from_secs(2);
@@ -249,6 +260,16 @@ pub struct Theme {
     /// Show the scrollbar mode, default: Scrolling
     #[serde(alias = "scrollbar_show")]
     pub scrollbar_mode: ScrollbarMode,
+    /// How tall every [`crate::TitleBar`] is drawn, default
+    /// [`crate::TITLE_BAR_HEIGHT`]. A dialog's backdrop leaves it alone, and
+    /// sheets and notifications keep clear of it: change it with
+    /// [`Theme::set_title_bar_height`], which moves them too.
+    #[serde(skip, default = "default_title_bar_height")]
+    pub title_bar_height: Pixels,
+    /// QUILL: sizes and corners of the kit's parts, by default the kit's
+    /// own. After a change to its scrollbar call [`Theme::sync_base`].
+    #[serde(skip)]
+    pub shape: PartShape,
     /// The notification setting.
     #[serde(skip)]
     pub notification: NotificationSettings,
@@ -303,6 +324,16 @@ impl Theme {
     #[inline(always)]
     pub fn global_mut(cx: &mut App) -> &mut Theme {
         cx.global_mut::<Theme>()
+    }
+
+    /// Draws title bars `height` tall. The sheet's top margin and the
+    /// notifications' top margin, which clear the title bar, move by the same
+    /// amount, so a margin the app set itself keeps its distance from the bar.
+    pub fn set_title_bar_height(&mut self, height: Pixels) {
+        let shift = height - self.title_bar_height;
+        self.title_bar_height = height;
+        self.sheet.margin_top += shift;
+        self.notification.margins.top += shift;
     }
 
     /// Edits the global theme and keeps every copy of it in step.
@@ -471,18 +502,33 @@ impl Theme {
             gpui_base::ThemeAppearance::Light
         };
         theme.tokens = self.semantic_tokens();
+        let thumb = self.shape.scrollbar;
+        let radius = thumb.corner.unwrap_or(self.radius);
+        // The track is what takes the pointer: as wide as the thumb reaches.
+        let reach = (thumb.width.is_some() || thumb.inset.is_some()).then(|| {
+            let width = thumb
+                .width
+                .map_or(SCROLLBAR_THUMB_ACTIVE_WIDTH, |width| width + SCROLLBAR_THUMB_GROWS);
+            (width + thumb.inset.unwrap_or(SCROLLBAR_THUMB_INSET)).max(gpui_base::Scrollbar::width())
+        });
         theme.scrollbar = gpui_base::ScrollbarTheme::new()
             .with_mode(self.scrollbar_mode)
             .with_motion(scrollbar_motion(self.scrollbar_mode, &self.motion))
             .with_styles(
                 gpui_base::ScrollbarStyles::default()
-                    .track(|style| style.bg(self.scrollbar))
+                    .track(|style| {
+                        style
+                            .bg(self.scrollbar)
+                            .when_some(reach, |style, reach| style.width(reach))
+                    })
                     .track_hover(|style| style.bg(self.scrollbar))
                     .track_active(|style| style.bg(self.scrollbar).border_color(self.border))
                     .thumb(|style| {
                         style
                             .bg(self.tokens.scrollbar_thumb)
-                            .radius(self.radius)
+                            .radius(radius)
+                            .when_some(thumb.width, |style, width| style.width(width))
+                            .when_some(thumb.inset, |style, inset| style.inset(inset))
                             .when(gpui_base::is_mobile(), |style| {
                                 style
                                     .width(MOBILE_SCROLLBAR_THUMB_WIDTH)
@@ -493,7 +539,11 @@ impl Theme {
                     .thumb_hover(|style| {
                         style
                             .bg(self.tokens.scrollbar_thumb_hover)
-                            .radius(self.radius)
+                            .radius(radius)
+                            .when_some(thumb.width, |style, width| {
+                                style.width(width + SCROLLBAR_THUMB_GROWS)
+                            })
+                            .when_some(thumb.inset, |style, inset| style.inset(inset))
                             .when(gpui_base::is_mobile(), |style| {
                                 style
                                     .width(SCROLLBAR_THUMB_HOVER_WIDTH)
@@ -503,7 +553,11 @@ impl Theme {
                     .thumb_active(|style| {
                         style
                             .bg(self.tokens.scrollbar_thumb_hover)
-                            .radius(self.radius)
+                            .radius(radius)
+                            .when_some(thumb.width, |style, width| {
+                                style.width(width + SCROLLBAR_THUMB_GROWS)
+                            })
+                            .when_some(thumb.inset, |style, inset| style.inset(inset))
                             .when(gpui_base::is_mobile(), |style| {
                                 style
                                     .width(SCROLLBAR_THUMB_ACTIVE_WIDTH)
@@ -834,6 +888,22 @@ mod semantic_token_tests {
         assert!(shadows.md.is_empty());
         assert!(shadows.lg.is_empty());
     }
+
+    #[test]
+    fn a_shorter_title_bar_moves_sheets_and_notifications_up_with_it() {
+        let mut theme = Theme::default();
+        let sheet = theme.sheet.margin_top;
+        let notifications = theme.notification.margins.top;
+        assert_eq!(theme.title_bar_height, crate::TITLE_BAR_HEIGHT);
+
+        theme.set_title_bar_height(crate::TITLE_BAR_HEIGHT - px(8.));
+        assert_eq!(theme.sheet.margin_top, sheet - px(8.));
+        assert_eq!(theme.notification.margins.top, notifications - px(8.));
+
+        theme.set_title_bar_height(crate::TITLE_BAR_HEIGHT);
+        assert_eq!(theme.sheet.margin_top, sheet);
+        assert_eq!(theme.notification.margins.top, notifications);
+    }
 }
 
 impl From<&ThemeColor> for Theme {
@@ -851,6 +921,8 @@ impl From<&ThemeColor> for Theme {
             shadow: true,
             focus_ring: true,
             scrollbar_mode: ScrollbarMode::default(),
+            shape: PartShape::default(),
+            title_bar_height: crate::TITLE_BAR_HEIGHT,
             notification: NotificationSettings::default(),
             list: ListSettings::default(),
             colors: *colors,

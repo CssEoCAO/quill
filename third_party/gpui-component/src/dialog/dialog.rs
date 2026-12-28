@@ -14,7 +14,7 @@ use gpui_base::{ElementExt as _, LogicalStyledExt as _, TextSelectionScopeId, mo
 use rust_i18n::t;
 
 use crate::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt, TITLE_BAR_HEIGHT, WindowExt as _,
+    ActiveTheme as _, IconName, Sizable as _, StyledExt, WindowExt as _,
     animation::cubic_bezier,
     button::{Button, ButtonVariant, ButtonVariants as _},
     dialog::{DialogContent, DialogDispatchAnchor, DialogTitle},
@@ -399,6 +399,8 @@ pub struct Dialog {
     pub(crate) selection_scope: TextSelectionScopeId,
     pub(crate) motion: Option<DialogMotion>,
     pub(crate) id: usize,
+    /// QUILL: see [`Dialog::wrap_surface`].
+    surface_wrap: Option<Box<dyn FnOnce(AnyElement) -> AnyElement>>,
 }
 
 /// The text of a plain-text element, for the dialog's accessible name. A
@@ -464,7 +466,18 @@ impl Dialog {
             initial_focus_pending: Rc::default(),
             motion: None,
             id: 0,
+            surface_wrap: None,
         }
+    }
+
+    /// QUILL: wrap the dialog's surface (everything it shows above the
+    /// backdrop) in `wrap`. The base dialog lays the surface out in place
+    /// but prepaints and paints it in a deferred pass, after the rest of the
+    /// window, so an element that sets something up for its subtree while
+    /// it draws (an image cache) has to sit inside the surface to cover it.
+    pub fn wrap_surface(mut self, wrap: impl FnOnce(AnyElement) -> AnyElement + 'static) -> Self {
+        self.surface_wrap = Some(Box::new(wrap));
+        self
     }
 
     /// Sets the trigger element for the dialog.
@@ -793,7 +806,9 @@ impl RenderOnce for Dialog {
         let base_size = window.text_style().font_size;
         let rem_size = window.rem_size();
 
-        let mut paddings = Edges::all(px(16.));
+        // QUILL: the app's own space around a dialog (`PartShape`).
+        let shape = cx.theme().shape.dialog;
+        let mut paddings = Edges::all(shape.padding.unwrap_or(px(16.)));
         if let Some(pl) = self.style.padding.left {
             paddings.left = pl.to_pixels(base_size, rem_size);
         }
@@ -814,6 +829,16 @@ impl RenderOnce for Dialog {
             .iter()
             .rposition(|dialog| !dialog.closing);
         let is_topmost = !closing && topmost == Some(layer_ix);
+        // QUILL: the app's popover shape may give dialogs another radius.
+        let dialog_radius = shape.corner.unwrap_or_else(|| {
+            crate::popover_shape::popover_shape(window, cx)
+                .map_or(cx.theme().radius_lg, |shape| shape.dialog_radius)
+        });
+        let surface_wrap = self.surface_wrap.take();
+        let wrap_surface = move |surface: AnyElement| match surface_wrap {
+            Some(wrap) => wrap(surface),
+            None => surface,
+        };
 
         anchored()
             .position(point(window_paddings.left, window_paddings.top))
@@ -847,7 +872,7 @@ impl RenderOnce for Dialog {
                             .accessibility_description(self.accessible_description.clone())
                             .close_on_escape(self.props.keyboard && !closing)
                             .close_on_backdrop_press(self.props.overlay_closable && !closing)
-                            .dismiss_below_y(TITLE_BAR_HEIGHT)
+                            .dismiss_below_y(cx.theme().title_bar_height)
                             .when(self.props.overlay && !closing, |this| {
                                 this.backdrop(
                                     div()
@@ -909,7 +934,7 @@ impl RenderOnce for Dialog {
                                         .bg(cx.theme().tokens.background)
                                         .border_1()
                                         .border_color(cx.theme().border)
-                                        .rounded(cx.theme().radius_lg)
+                                        .rounded(dialog_radius)
                                         .min_h_24()
                                         .pt(paddings.top)
                                         .pb(paddings.bottom)
@@ -982,7 +1007,8 @@ impl RenderOnce for Dialog {
                                                 div()
                                                     .pl(paddings.left)
                                                     .pr(paddings.right)
-                                                    .child(footer),
+                                                    // QUILL: its buttons may be words.
+                                                    .child(crate::button::dialog_foot(footer)),
                                             )
                                         })
                                         .children(self.props.close_button.then(|| {
@@ -1042,9 +1068,9 @@ impl RenderOnce for Dialog {
                                                     window_paddings.top + margin,
                                                 );
                                                 surface.progress = visibility;
-                                                surface.into_any_element()
+                                                wrap_surface(surface.into_any_element())
                                             } else {
-                                                surface.into_any_element()
+                                                wrap_surface(surface.into_any_element())
                                             }
                                         }),
                                 )

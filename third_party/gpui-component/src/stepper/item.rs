@@ -133,7 +133,8 @@ impl RenderOnce for StepperItem {
             .id(("stepper-item", self.step))
             .test_support()
             .role(Role::ListItem)
-            .aria_position_in_set(self.step)
+            // QUILL: 1-based; Quill's gpui stores the 0-based AccessKit value.
+            .aria_position_in_set(self.step + 1)
             .when(self.total_items > 0, |this| {
                 this.aria_size_of_set(self.total_items)
             })

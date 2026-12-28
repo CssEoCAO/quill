@@ -90,7 +90,7 @@ impl Render for SignatureHelpPopover {
                 div()
                     .flex()
                     .child(
-                        editor_popover("signature-help-popover", cx)
+                        editor_popover("signature-help-popover", window, cx)
                             .test_support()
                             .text_sm()
                             .px_2()

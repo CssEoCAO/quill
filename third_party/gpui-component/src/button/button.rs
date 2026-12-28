@@ -200,6 +200,9 @@ impl ButtonVariant {
     }
 }
 
+/// QUILL: how much of the text's color a ripple has.
+const RIPPLE: f32 = 0.18;
+
 /// A Button element.
 #[derive(IntoElement)]
 pub struct Button {
@@ -219,7 +222,8 @@ pub struct Button {
     toggled: Option<bool>,
     expanded: Option<bool>,
     aria_selected: Option<bool>,
-    active_descendant: bool,
+    has_popup: Option<gpui::accesskit::HasPopup>,
+    position_in_set: Option<usize>,
     role: RoleOverride,
     variant: ButtonVariant,
     rounded: ButtonRounded,
@@ -275,7 +279,8 @@ impl Button {
             toggled: None,
             expanded: None,
             aria_selected: None,
-            active_descendant: false,
+            has_popup: None,
+            position_in_set: None,
             role: RoleOverride::default(),
             variant: ButtonVariant::default(),
             rounded: ButtonRounded::Medium,
@@ -532,9 +537,15 @@ impl Button {
         self
     }
 
-    /// Mark the button as its focused container's highlighted child, so a screen reader reads it.
-    pub(crate) fn active_descendant(mut self, active: bool) -> Self {
-        self.active_descendant = active;
+    /// Expose the popup type controlled by this button to assistive technology.
+    pub fn aria_has_popup(mut self, has_popup: gpui::accesskit::HasPopup) -> Self {
+        self.has_popup = Some(has_popup);
+        self
+    }
+
+    /// Expose the 1-based position of this button in its set to assistive technology.
+    pub fn aria_position_in_set(mut self, position: usize) -> Self {
+        self.position_in_set = Some(position);
         self
     }
 
@@ -682,7 +693,16 @@ impl InteractiveElement for Button {
 
 impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let style: ButtonVariant = self.variant;
+        let shape = cx.theme().shape.button;
+        // QUILL: at the foot of a dialog a button may be a word alone.
+        let word = super::word_at_foot(self.variant, cx);
+        let style: ButtonVariant = word.unwrap_or(self.variant);
+        let outline = self.outline && word.is_none();
+        // QUILL: the app's own space beside the text gives way where the
+        // foot of a dialog has no room for all of its buttons.
+        let gives = super::in_foot()
+            .then(|| shape.space_that_gives(self.size, self.compact))
+            .flatten();
         let interactive = self.interactive();
         let hoverable = self.hoverable();
         let disabled = self.disabled;
@@ -697,9 +717,9 @@ impl RenderOnce for Button {
         let mut base = self.base;
         let children = self.children;
         let instance_style = base.style().clone();
-        let normal_style = style.normal(self.outline, cx);
-        let selected_style = style.selected(self.outline, cx);
-        let mut disabled_style = style.disabled(self.outline, selected, cx);
+        let normal_style = style.normal(outline, cx);
+        let selected_style = style.selected(outline, cx);
+        let mut disabled_style = style.disabled(outline, selected, cx);
         if instance_style.background.is_some() {
             // The caller's fill stays as it is, so the text has to show the state.
             let enabled = if selected {
@@ -739,7 +759,7 @@ impl RenderOnce for Button {
 
         let rounding = match self.rounded {
             ButtonRounded::Small => cx.theme().radius * 0.5,
-            ButtonRounded::Medium => cx.theme().radius,
+            ButtonRounded::Medium => shape.corner.unwrap_or(cx.theme().radius),
             ButtonRounded::Large => cx.theme().radius * 2.0,
             ButtonRounded::Size(px) => px,
             ButtonRounded::None => Pixels::ZERO,
@@ -787,6 +807,7 @@ impl RenderOnce for Button {
                             .px_3()
                             .when(self.compact, |this| this.min_w_8().px_2()),
                     }
+                    .map(|this| shape.frame(this, self.size, self.compact, gives))
                 }
             })
             .when(border_corners.top_left, |this| this.rounded_tl(rounding))
@@ -795,7 +816,7 @@ impl RenderOnce for Button {
             .when(border_corners.bottom_right, |this| {
                 this.rounded_br(rounding)
             })
-            .when(self.variant.is_default() || self.outline, |this| {
+            .when(style.is_default() || outline, |this| {
                 this.when(border_edges.left, |this| this.border_l_1())
                     .when(border_edges.right, |this| this.border_r_1())
                     .when(border_edges.top, |this| this.border_t_1())
@@ -810,7 +831,7 @@ impl RenderOnce for Button {
                     // to the pointer, it is not waiting for another click.
                     .when(interactive, |this| {
                         this.when_some(hover_group, |this, group| {
-                            let idle_bg = style.hovered(self.outline, cx).bg.opacity(0.5);
+                            let idle_bg = style.hovered(outline, cx).bg.opacity(0.5);
                             this.when(hover_group_held, |this| this.bg(idle_bg))
                                 .group_hover(group, |this| this.bg(idle_bg))
                         })
@@ -823,7 +844,7 @@ impl RenderOnce for Button {
                         let this = if selected {
                             this
                         } else {
-                            let active_style = style.active(self.outline, cx);
+                            let active_style = style.active(outline, cx);
                             this.bg(active_style.bg)
                                 .border_color(active_style.border)
                                 .text_color(active_style.fg)
@@ -835,6 +856,15 @@ impl RenderOnce for Button {
                     })
                 },
             )
+            // QUILL: a wave in the text's color in place of the pressed fill.
+            .when_some(
+                cx.theme()
+                    .shape
+                    .press
+                    .ripple(style.hovered(outline, cx).fg.opacity(RIPPLE))
+                    .filter(|_| interactive && !selected),
+                |this, ripple| this.press_ripple(ripple),
+            )
             .hover(|this| {
                 // Always register the hover style: GPUI only refreshes the cached
                 // hover state while one is present. If a selected button skipped it,
@@ -842,7 +872,7 @@ impl RenderOnce for Button {
                 if !interactive || selected {
                     return this;
                 }
-                let hover_style = style.hovered(self.outline, cx);
+                let hover_style = style.hovered(outline, cx);
                 this.bg(hover_style.bg)
                     .border_color(hover_style.border)
                     .text_color(hover_style.fg)
@@ -850,19 +880,16 @@ impl RenderOnce for Button {
             .line_height(relative(1.25))
             .refine_style(&instance_style);
 
-        // The explicit name wins, then the visible label. An icon-only button
-        // has neither, so its tooltip becomes the name, as it does for Toggle
-        // and as an HTML `title` is the last-resort name; a named button keeps
-        // the tooltip as its description.
-        let tooltip = self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone());
-        let (accessibility_label, description) = match self
-            .accessibility_label
-            .clone()
-            .or_else(|| self.label.clone())
-        {
-            Some(label) => (Some(label), tooltip),
-            None => (tooltip, None),
-        };
+        // The explicit name wins, then the visible label. Without either or custom
+        // children (an icon-only button), a non-empty tooltip becomes the name;
+        // otherwise a tooltip only describes the button when it adds information
+        // beyond the resolved name.
+        let (accessibility_label, description) = super::resolve_tooltip_a11y(
+            self.accessibility_label,
+            self.label.clone(),
+            !children.is_empty(),
+            self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone()),
+        );
         // A loading button with no icon shows the spinner where an icon would sit.
         let icon = self.icon.or_else(|| {
             self.loading.then(|| {
@@ -882,12 +909,14 @@ impl RenderOnce for Button {
             .items_center()
             .justify_center()
             .button_text_size(self.size)
+            .map(|this| shape.text(this, self.size))
             .map(|this| match self.size {
                 Size::XSmall => this.gap_1(),
                 Size::Small => this.gap_1(),
                 _ => this.gap_2(),
             })
             .refine_style(&self.content_style)
+            .children(gives.map(crate::theme::ButtonShape::giving_space))
             .when_some(icon, |this, icon| {
                 this.child(
                     icon.loading_icon(self.loading_icon)
@@ -899,12 +928,15 @@ impl RenderOnce for Button {
                 this.child(
                     div()
                         .min_w_0()
+                        // QUILL: the space beside it goes first.
+                        .when(gives.is_some(), |this| this.flex_shrink_0())
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .child(label),
                 )
             })
             .children(children)
+            .children(gives.map(crate::theme::ButtonShape::giving_space))
             .when(self.dropdown_caret, |this| {
                 this.when(has_content, |this| this.justify_between())
                     .child(Caret::new(self.size).text_color(caret_color))
@@ -956,7 +988,12 @@ impl RenderOnce for Button {
         .when_some(self.aria_selected, |this, selected| {
             this.aria_selected(selected)
         })
-        .when(self.active_descendant, |this| this.aria_active_descendant())
+        .when_some(self.has_popup, |this, has_popup| {
+            this.aria_has_popup(has_popup)
+        })
+        .when_some(self.position_in_set, |this, position| {
+            this.aria_position_in_set(position)
+        })
         .track_focus(&focus_handle)
         .tab_index(self.tab_index)
         .tab_stop(self.tab_stop)

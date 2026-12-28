@@ -647,9 +647,8 @@ where
         let low_fn = low_fn.clone();
         let close_fn = close_fn.clone();
 
-        let mask = self.y_domain.is_some().then(|| ContentMask {
-            bounds: self.axes.plot_bounds(bounds, height),
-        });
+        let mask = (self.y_domain.is_some())
+            .then(|| ContentMask::rect(self.axes.plot_bounds(bounds, height)));
         // The candles draw in from the left under a mask.
         let reveal = reveal_mask(bounds, left, self.appear.get().progress());
         let candles = |window: &mut Window| {

@@ -6,7 +6,7 @@ use crate::{
     tooltip::ComponentTooltip,
 };
 use gpui::{
-    AbsoluteLength, App, Background, ElementId, Hsla, InteractiveElement, IntoElement,
+    AbsoluteLength, App, Background, ElementId, Hsla, InteractiveElement, IntoElement, Pixels,
     ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _, StyleRefinement,
     Styled, Window, div, prelude::FluentBuilder as _, px, rems,
 };
@@ -223,6 +223,18 @@ impl RenderOnce for Switch {
             _ => (2.25, 1.25, 1.),
         };
         let inset = 0.125;
+        // QUILL: the app's own sizes (`PartShape`, in pixels). The thumb fills
+        // the height and always has some way to go.
+        let shape = cx.theme().shape.switch;
+        let (bg_width, bg_height, bar_width) = match self.size {
+            Size::Medium => {
+                let rem = |size: Pixels| size / window.rem_size();
+                let height = shape.height.map_or(bg_height, rem);
+                let width = shape.width.map_or(bg_width, rem).max(height + inset * 2.);
+                (width, height, height - inset * 2.)
+            }
+            _ => (bg_width, bg_height, bar_width),
+        };
         let radius: AbsoluteLength = if cx.theme().radius >= px(4.) {
             rems(bg_height).into()
         } else {

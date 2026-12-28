@@ -878,7 +878,7 @@ impl RenderOnce for DatePicker {
                         div()
                             .occlude()
                             .p_3()
-                            .popover_style(cx)
+                            .popover_style(window, cx)
                             .on_mouse_down_out(
                                 window.listener_for(&self.state, DatePickerState::dismiss),
                             )
@@ -931,6 +931,7 @@ impl RenderOnce for DatePicker {
                                             }),
                                     ),
                             ),
+                        window,
                         cx,
                     ))
                     .with_priority(gpui_base::layer_priority(gpui_base::POPUP_PRIORITY))

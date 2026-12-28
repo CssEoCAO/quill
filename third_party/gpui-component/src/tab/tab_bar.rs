@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Background, Bounds, BoxShadow, ClickEvent, Context,
-    Edges, Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId,
+    Edges, Element, ElementId, Entity, EntityId, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, Position, Rems, Render,
     RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Style,
     StyleRefinement, Styled, Window, canvas, div, point, prelude::FluentBuilder as _, px, rems,
@@ -16,7 +16,10 @@ use smallvec::SmallVec;
 
 use super::{
     Tab, TabVariant,
-    tab::{DRAG_PREVIEW_MAX_WIDTH, FOLDER_TAB_GAP, FolderTabMetrics, TabMenuTitle, tab_text_size},
+    tab::{
+        DRAG_PREVIEW_MAX_WIDTH, FOLDER_TAB_GAP, FolderTabMetrics, TabMenuTitle, TabMetrics,
+        tab_text_size,
+    },
 };
 use crate::button::{Button, ButtonVariants as _};
 use crate::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -30,6 +33,8 @@ use crate::{
 struct TabIndicatorBounds {
     container: Bounds<Pixels>,
     tabs: Vec<Bounds<Pixels>>,
+    /// QUILL: the labels', where the underline is under them.
+    labels: Vec<Option<Bounds<Pixels>>>,
     /// Where the last render placed the indicator, as [`Self::place`] gives it
     /// (no width before the tabs were measured).
     placed: (Pixels, Pixels),
@@ -42,6 +47,7 @@ impl TabIndicatorBounds {
         Self {
             container: Bounds::default(),
             tabs: vec![Bounds::default(); num_tabs],
+            labels: vec![None; num_tabs],
             placed: (px(0.), px(0.)),
             rtl,
         }
@@ -53,8 +59,19 @@ impl TabIndicatorBounds {
         if self.rtl != rtl {
             self.rtl = rtl;
             self.tabs.clear();
+            self.labels.clear();
         }
         self.tabs.resize(num_tabs, Bounds::default());
+        self.labels.resize(num_tabs, None);
+    }
+
+    /// QUILL: what the indicator of tab `ix` is as wide as.
+    fn marked(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.labels
+            .get(ix)
+            .copied()
+            .flatten()
+            .or_else(|| self.tabs.get(ix).copied())
     }
 
     /// Where the tab at `ix` is: its left edge from the start edge of the
@@ -67,7 +84,7 @@ impl TabIndicatorBounds {
         } else {
             first.left()
         };
-        let tab = self.tabs.get(ix)?;
+        let tab = self.marked(ix)?;
         Some((tab.left() - start, tab.size.width))
     }
 }
@@ -179,6 +196,41 @@ pub struct TabBar {
     on_click: Option<Rc<dyn Fn(&usize, &mut Window, &mut App) + 'static>>,
     context_menu: Option<Rc<TabContextMenu>>,
     on_reorder: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App) + 'static>>,
+    /// QUILL (glass effects): whether the segmented selection may be glass.
+    glass_selection: bool,
+    /// QUILL: the bar's own corner radius, in place of the theme's.
+    bar_radius: Option<Pixels>,
+    /// QUILL: the solid segmented selection's fill, in place of the
+    /// theme's background (which some themes barely tell from the bar).
+    selection_fill: Option<Hsla>,
+    /// QUILL: suppress the internal spring indicator so an external layer paints it.
+    external_indicator: bool,
+    /// QUILL: reports the selected tab's prepainted window bounds.
+    on_selected_bounds: Option<Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)>>,
+    /// QUILL: sizes of the tabs in place of the variant's.
+    metrics: Option<TabMetrics>,
+    /// QUILL: the underline's own height, corner and width.
+    underline_style: UnderlineStyle,
+}
+
+/// QUILL: how [`TabVariant::Underline`] draws its line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnderlineStyle {
+    pub height: Pixels,
+    pub radius: Pixels,
+    /// As wide as the tab's label instead of the whole tab. A tab without a
+    /// label keeps the whole width.
+    pub under_label: bool,
+}
+
+impl Default for UnderlineStyle {
+    fn default() -> Self {
+        Self {
+            height: px(2.),
+            radius: px(0.),
+            under_label: false,
+        }
+    }
 }
 
 impl TabBar {
@@ -196,6 +248,13 @@ impl TabBar {
             variant: TabVariant::default(),
             size: Size::default(),
             last_empty_space: div().w_3().into_any_element(),
+            glass_selection: false,
+            bar_radius: None,
+            selection_fill: None,
+            external_indicator: false,
+            on_selected_bounds: None,
+            metrics: None,
+            underline_style: UnderlineStyle::default(),
             selected_index: None,
             on_click: None,
             context_menu: None,
@@ -204,6 +263,12 @@ impl TabBar {
             max_width: None,
             on_reorder: None,
         }
+    }
+
+    /// Set the accessible label for the tab list.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.base = self.base.aria_label(label);
+        self
     }
 
     /// Set the Tab variant, all children will inherit the variant.
@@ -228,6 +293,63 @@ impl TabBar {
     pub fn segmented(mut self) -> Self {
         self.variant = TabVariant::Segmented;
         self
+    }
+
+    /// QUILL (glass effects): let the app draw the segmented or pill
+    /// selection as glass (`popover_glass`).
+    pub fn glass_selection(mut self) -> Self {
+        self.glass_selection = true;
+        self
+    }
+
+    /// QUILL: round a segmented bar with `radius` instead of the theme's;
+    /// its selected pill follows, concentric with it.
+    pub fn bar_radius(mut self, radius: Pixels) -> Self {
+        self.bar_radius = Some(radius);
+        self
+    }
+
+    /// QUILL: fill the solid segmented selection with `fill` instead of the
+    /// theme's background, so it stands out from the bar in any theme.
+    pub fn selection_fill(mut self, fill: Hsla) -> Self {
+        self.selection_fill = Some(fill);
+        self
+    }
+
+    /// QUILL: let an external animation layer draw the sliding indicator
+    /// instead of driving a spring on the enclosing view.
+    pub fn external_indicator(mut self, external: bool) -> Self {
+        self.external_indicator = external;
+        self
+    }
+
+    /// QUILL: receive the selected tab's prepainted window bounds.
+    pub fn on_selected_bounds(
+        mut self,
+        f: impl Fn(usize, Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_selected_bounds = Some(Rc::new(f));
+        self
+    }
+
+    /// QUILL: give the tabs sizes of their own.
+    pub fn metrics(mut self, metrics: TabMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// QUILL: draw the underline with a height, corner and width of its own.
+    /// Under the label, [`Self::on_selected_bounds`] reports the label's
+    /// bounds too.
+    pub fn underline_style(mut self, style: UnderlineStyle) -> Self {
+        self.underline_style = style;
+        self
+    }
+
+    /// The bar's corner radius: its own, or the variant's for its size.
+    fn corner_radius(&self, cx: &App) -> Pixels {
+        self.bar_radius
+            .unwrap_or_else(|| self.variant.tab_bar_radius(self.size, cx))
     }
 
     /// Set the Tab variant to Underline, all children will inherit the variant.
@@ -483,8 +605,8 @@ impl TabBar {
         let init_key = format!("{}-tab-init", self.id);
 
         let prev_selected = window.use_keyed_state(prev_key, cx, |_, _| selected_ix);
-        // (to_left, to_width, epoch)
-        let anim_params = window.use_keyed_state(anim_key, cx, |_, _| (px(0.), px(0.), 0u64));
+        // (to_left, to_width, epoch, jumps)
+        let anim_params = window.use_keyed_state(anim_key, cx, |_, _| (px(0.), px(0.), 0u64, 0u64));
         let initialized = window.use_keyed_state(init_key, cx, |_, _| false);
 
         // First frame: trigger re-render to capture bounds via on_prepaint
@@ -494,7 +616,7 @@ impl TabBar {
 
         self.update_anim_params(selected_ix, bounds_rc, &prev_selected, &anim_params, cx);
 
-        let (to_left, to_width, epoch) = *anim_params.read(cx);
+        let (to_left, to_width, epoch, jumps) = *anim_params.read(cx);
         if let Some(rc) = bounds_rc {
             rc.borrow_mut().placed = (to_left, to_width);
         }
@@ -505,7 +627,11 @@ impl TabBar {
         // The springs hold the indicator's own position and velocity, so a tab
         // switched again mid-slide is redirected from where the indicator
         // actually is rather than restarted from the tab it left.
-        let indicator_key = format!("{}-tab-indicator", self.id);
+        //
+        // Quill: `jumps` counts bounds-only changes (a badge changing a tab's
+        // width). It is part of the spring key, and a spring adopts its first
+        // value immediately, so those changes jump instead of animating.
+        let indicator_key = format!("{}-tab-indicator-{}", self.id, jumps);
         let left = spring(
             (indicator_key.clone(), "left"),
             to_left,
@@ -528,8 +654,21 @@ impl TabBar {
         let variant = self.variant;
         let size = self.size;
         let inner_height = variant.inner_height(size);
-        let inner_radius = variant.inner_radius(size, cx);
+        let inner_radius = variant.inner_radius(size, self.corner_radius(cx));
 
+        // QUILL (glass effects): the segmented selection can be glass that
+        // clears while it slides (`popover_glass`).
+        let travel = ((left - to_left).abs() / to_width.max(px(1.))).clamp(0., 1.);
+        // A pill is a lit row's glass (`Highlight`), a segment the
+        // sliding selection.
+        let selection_surface = match variant {
+            TabVariant::Pill => crate::popover_glass::PopoverGlassSurface::Highlight,
+            _ => crate::popover_glass::PopoverGlassSurface::TabSelection { travel },
+        };
+        let selection_glass = self
+            .glass_selection
+            .then(|| crate::popover_glass::popover_glass(selection_surface, cx))
+            .flatten();
         let indicator = div()
             .absolute()
             .top_0()
@@ -543,31 +682,43 @@ impl TabBar {
                     div()
                         .w_full()
                         .h(inner_height)
-                        .bg(cx.theme().tokens.background)
                         .rounded(inner_radius)
                         .refine_style(corners)
-                        .shadow(raised_shadow())
-                        // Composited over the bar, as a translucent fill would
-                        // let the shadow show through.
-                        .when(disabled, |this| {
-                            let fill = cx.theme().background.opacity(DISABLED_OPACITY);
-                            this.bg(cx.theme().tab_bar_segmented.blend(fill)).shadow(
-                                raised_shadow()
-                                    .into_iter()
-                                    .map(|shadow| BoxShadow {
-                                        color: shadow.color.opacity(DISABLED_OPACITY),
-                                        ..shadow
-                                    })
-                                    .collect(),
-                            )
+                        .map(|pill| match selection_glass {
+                            Some(lens) => pill.backdrop_glass(Some(lens)),
+                            None if disabled => {
+                                // Composited over the bar, as a translucent fill would
+                                // let the shadow show through.
+                                let fill = self
+                                    .selection_fill
+                                    .unwrap_or(cx.theme().background)
+                                    .opacity(DISABLED_OPACITY);
+                                pill.bg(cx.theme().tab_bar_segmented.blend(fill)).shadow(
+                                    raised_shadow()
+                                        .into_iter()
+                                        .map(|shadow| BoxShadow {
+                                            color: shadow.color.opacity(DISABLED_OPACITY),
+                                            ..shadow
+                                        })
+                                        .collect(),
+                                )
+                            }
+                            None => match self.selection_fill {
+                                Some(fill) => pill.bg(fill),
+                                None => pill.bg(cx.theme().tokens.background),
+                            }
+                            .shadow(raised_shadow()),
                         }),
                 ),
                 TabVariant::Pill => el.flex().items_center().child(
                     div()
                         .size_full()
-                        .bg(cx.theme().tokens.primary)
                         .rounded(cx.theme().radius_full())
-                        .refine_style(corners),
+                        .refine_style(corners)
+                        .map(|pill| match selection_glass {
+                            Some(lens) => pill.backdrop_glass(Some(lens)),
+                            None => pill.bg(cx.theme().tokens.primary),
+                        }),
                 ),
                 TabVariant::Underline => el.child(
                     div()
@@ -575,11 +726,16 @@ impl TabBar {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .h(px(2.))
+                        .h(self.underline_style.height)
+                        .rounded(self.underline_style.radius)
                         .bg(cx.theme().tokens.primary),
                 ),
                 _ => el,
             });
+
+        // Quill: lets the tests read where the indicator is drawn.
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+        let indicator = indicator.debug_selector(|| "tab-indicator".into());
 
         Some((indicator, left, epoch))
     }
@@ -590,7 +746,7 @@ impl TabBar {
         selected_ix: usize,
         bounds_rc: &Option<Rc<RefCell<TabIndicatorBounds>>>,
         prev_selected: &gpui::Entity<usize>,
-        anim_params: &gpui::Entity<(Pixels, Pixels, u64)>,
+        anim_params: &gpui::Entity<(Pixels, Pixels, u64, u64)>,
         cx: &mut App,
     ) {
         let rc = match bounds_rc {
@@ -620,7 +776,8 @@ impl TabBar {
                     Some(_) => epoch + 1,
                     None => epoch,
                 };
-                anim_params.update(cx, |v, _| *v = (left, width, epoch));
+                let jumps = anim_params.read(cx).3;
+                anim_params.update(cx, |v, _| *v = (left, width, epoch, jumps));
             }
             drop(bounds);
             prev_selected.update(cx, |v, _| *v = selected_ix);
@@ -628,10 +785,18 @@ impl TabBar {
         }
 
         if let Some((left, width)) = place {
-            let (to_left, to_width, epoch) = *anim_params.read(cx);
+            const BOUNDS_EPSILON: Pixels = px(0.5);
+            let (to_left, to_width, epoch, jumps) = *anim_params.read(cx);
 
-            if left != to_left || width != to_width {
-                anim_params.update(cx, |v, _| *v = (left, width, epoch));
+            if (left - to_left).abs() > BOUNDS_EPSILON
+                || (width - to_width).abs() > BOUNDS_EPSILON
+            {
+                // Quill: the selection did not change, only the tab's bounds
+                // did, so move the indicator without a spring (tdesktop
+                // animates only on selection change). The first measurement
+                // (to_width == 0) keeps its key: nothing to animate from.
+                let jumps = if to_width > px(0.) { jumps + 1 } else { jumps };
+                anim_params.update(cx, |v, _| *v = (left, width, epoch, jumps));
             }
         }
     }
@@ -652,6 +817,7 @@ impl Sizable for TabBar {
 
 impl RenderOnce for TabBar {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let corner_radius = self.corner_radius(cx);
         let default_gap = match self.size {
             Size::Small | Size::XSmall => rems(0.5),
             Size::Large => rems(1.),
@@ -671,11 +837,9 @@ impl RenderOnce for TabBar {
                 (cx.theme().transparent.into(), padding, rems(0.25))
             }
             TabVariant::Segmented => {
-                let padding_x = match self.size {
-                    Size::XSmall => rems(0.125),
-                    Size::Small => rems(0.1875),
-                    _ => rems(0.25),
-                };
+                // QUILL: the pill's inset is in pixels (concentric with the bar's
+                // radius, `TabVariant::inner_radius`); the bar pads by the same.
+                let padding_x = rems(TabVariant::segment_inset(self.size) / window.rem_size());
                 let padding = Edges {
                     left: padding_x,
                     right: padding_x,
@@ -823,7 +987,23 @@ impl RenderOnce for TabBar {
             .and_then(|ix| self.children.get_mut(ix))
             .map(Tab::caller_corners)
             .unwrap_or_default();
-        let indicator = self.render_indicator(&bounds_rc, &selected_corners, window, cx);
+        // QUILL (glass effects): whether the sliding selection is glass now.
+        let glass_selection = self.glass_selection
+            && crate::popover_glass::popover_glass(
+                match self.variant {
+                    TabVariant::Pill => crate::popover_glass::PopoverGlassSurface::Highlight,
+                    _ => crate::popover_glass::PopoverGlassSurface::TabSelection { travel: 0. },
+                },
+                cx,
+            )
+            .is_some();
+        let external_indicator = self.external_indicator;
+        let on_selected_bounds = self.on_selected_bounds.clone();
+        let indicator = if external_indicator {
+            None
+        } else {
+            self.render_indicator(&bounds_rc, &selected_corners, window, cx)
+        };
         let indicator_epoch = indicator.as_ref().map(|(_, _, epoch)| *epoch).unwrap_or(0);
         let first_tab = Rc::new(Cell::new(None));
         let mut indicator_element = indicator.map(|(el, left, _)| {
@@ -837,7 +1017,8 @@ impl RenderOnce for TabBar {
                 el.left(left).into_any_element()
             }
         });
-        let indicator_ready = indicator_element.is_some();
+        let draws_indicator = indicator_element.is_some();
+        let indicator_ready = external_indicator || draws_indicator;
         // The indexes of the tabs at the left and right ends, which are laid
         // out, prepainted and painted first and last.
         let (left_ix, right_ix) = if rtl {
@@ -886,12 +1067,35 @@ impl RenderOnce for TabBar {
             tab.indicator_active = has_indicator;
             tab.indicator_ready = indicator_ready;
             tab.indicator_epoch = indicator_epoch;
+            tab.glass_selection = glass_selection;
+            tab.selection_fill = self.selection_fill;
+            tab.bar_radius = self.bar_radius;
             tab.hovered = hovered_ix == Some(ix);
+            tab.metrics = self.metrics;
+            let under_label = self.variant == TabVariant::Underline
+                && self.underline_style.under_label
+                && tab.label.is_some()
+                && tab.icon.is_none()
+                && max_width.is_some();
+            if let Some(rc) = &bounds_rc {
+                if !under_label && let Some(slot) = rc.borrow_mut().labels.get_mut(ix) {
+                    *slot = None;
+                }
+                tab.on_label_bounds = under_label.then(|| {
+                    let rc = rc.clone();
+                    Rc::new(move |bounds, _: &mut Window, _: &mut App| {
+                        if let Some(slot) = rc.borrow_mut().labels.get_mut(ix) {
+                            *slot = Some(bounds);
+                        }
+                    }) as _
+                });
+            }
             tab.separator = self.variant == TabVariant::Folder
                 && ix + 1 < num_tabs
                 && !has_shape(ix)
                 && !has_shape(ix + 1);
             let disabled = tab.disabled;
+            let reorderable = tab.reorderable;
             let mut tab = tab
                 .when_some(selected_index, |tab, selected_index| {
                     tab.selected(selected_index == ix)
@@ -959,7 +1163,7 @@ impl RenderOnce for TabBar {
                 .on_reorder
                 .as_ref()
                 .zip(drop_after.as_ref())
-                .filter(|_| !disabled)
+                .filter(|_| !disabled && reorderable)
             {
                 Self::attach_drag_reorder(
                     on_reorder.clone(),
@@ -981,6 +1185,8 @@ impl RenderOnce for TabBar {
             };
             let rendered = if let Some(ref rc) = bounds_rc {
                 let rc = rc.clone();
+                let selected = selected_index == Some(ix);
+                let on_selected_bounds = on_selected_bounds.clone();
                 // `tabs-inner` is tracked by `ScrollHandle`, which indexes its
                 // direct children. Keep the indicator inside the tab painted
                 // first so only logical tabs occupy those indices, and every
@@ -993,7 +1199,25 @@ impl RenderOnce for TabBar {
                         this
                     })
                     .when(push_end, |this| this.ml_auto())
-                    .on_prepaint(move |bounds, window, _| {
+                    .relative()
+                    .when(ix == left_ix, |this| {
+                        this.when_some(indicator_element.take(), |this, indicator| {
+                            this.child(indicator)
+                        })
+                    })
+                    .when(rtl && draws_indicator && ix == 0, |this| {
+                        this.child(RtlIndicatorPart {
+                            first_tab: first_tab.clone(),
+                            indicator: None,
+                        })
+                    })
+                    .child(tab)
+                    .on_prepaint(move |bounds, window, cx| {
+                        // QUILL: after the tab, whose label reports first.
+                        let marked = rc.borrow().labels.get(ix).copied().flatten().unwrap_or(bounds);
+                        if selected && let Some(cb) = &on_selected_bounds {
+                            cb(ix, marked, window, cx);
+                        }
                         let mut measured = rc.borrow_mut();
                         if let Some(slot) = measured.tabs.get_mut(ix) {
                             *slot = bounds;
@@ -1007,26 +1231,20 @@ impl RenderOnce for TabBar {
                         // last one this frame measures. Not while the bar has
                         // no width: render leaves the indicator where it was
                         // then.
-                        if ix == right_ix && measured.container.size.width > px(0.) {
+                        if ix == right_ix
+                            && !external_indicator
+                            && measured.container.size.width > px(0.)
+                        {
+                            const BOUNDS_EPSILON: Pixels = px(0.5);
                             let place = selected_index.and_then(|ix| measured.place(ix));
-                            if place.is_some_and(|place| place != measured.placed) {
+                            if place.is_some_and(|(left, width)| {
+                                (left - measured.placed.0).abs() > BOUNDS_EPSILON
+                                    || (width - measured.placed.1).abs() > BOUNDS_EPSILON
+                            }) {
                                 window.on_next_frame(move |_, cx| cx.notify(view));
                             }
                         }
                     })
-                    .relative()
-                    .when(ix == left_ix, |this| {
-                        this.when_some(indicator_element.take(), |this, indicator| {
-                            this.child(indicator)
-                        })
-                    })
-                    .when(rtl && indicator_ready && ix == 0, |this| {
-                        this.child(RtlIndicatorPart {
-                            first_tab: first_tab.clone(),
-                            indicator: None,
-                        })
-                    })
-                    .child(tab)
                     .into_any_element()
             } else if let Some(hovered_tab) = hovered_tab.clone() {
                 div()
@@ -1086,7 +1304,8 @@ impl RenderOnce for TabBar {
             }
         });
 
-        tabs.group("tab-bar")
+        tabs.on_focus_tab(move |ix, _, cx| reveal.reveal(ix, cx))
+            .group("tab-bar")
             .relative()
             // Prefix, tabs, overflow menu and suffix read from the start edge.
             .flex_row_dir(cx)
@@ -1108,7 +1327,7 @@ impl RenderOnce for TabBar {
                     )
                 },
             )
-            .rounded(self.variant.tab_bar_radius(self.size, cx))
+            .rounded(corner_radius)
             .paddings(paddings)
             .refine_style(&self.style)
             .when_some(self.prefix, |this, prefix| this.child(prefix))
@@ -1249,10 +1468,11 @@ impl Render for TabBarDragPreview {
     }
 }
 
-/// Scrolls a clicked tab into view, the way an `NSScrollView` reveals a
-/// clicked row, and leaves part of the tab beyond it showing so the strip
-/// visibly continues. Only a click starts this; selection, tab and layout
-/// changes leave the offset where the user put it.
+/// Scrolls a clicked or keyboard-focused tab into view, the way an
+/// `NSScrollView` reveals a row, and leaves part of the tab beyond it showing
+/// so the strip visibly continues. Only a click or keyboard focus move starts
+/// this; selection, tab and layout changes leave the offset where the user put
+/// it.
 #[derive(Clone)]
 struct TabReveal {
     spring_id: SharedString,
@@ -2867,6 +3087,23 @@ mod tests {
         }
     }
 
+    struct JumpHarness {
+        wide: bool,
+    }
+
+    impl Render for JumpHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let first = if self.wide { 120. } else { 60. };
+            div().w(px(400.)).child(
+                TabBar::new("jump-tabs")
+                    .underline()
+                    .selected_index(0)
+                    .child(Tab::new().w(px(first)).label("A").debug_selector(|| "jump-tab-0".into()))
+                    .child(Tab::new().w(px(60.)).label("B")),
+            )
+        }
+    }
+
     /// Right-clicking a tab opens the bar's menu built for that tab, and
     /// its item acts on that tab alone.
     #[gpui::test]
@@ -3513,5 +3750,30 @@ mod tests {
             settle(cx);
             assert_eq!(painted_underline(cx), rtl_indicator_tab(cx, selected));
         }
+    }
+
+    #[gpui::test]
+    fn indicator_jumps_when_only_the_selected_tab_resizes(cx: &mut TestAppContext) {
+        cx.update(crate::theme::init);
+        let (view, cx) = cx.add_window_view(|_, _| JumpHarness { wide: false });
+        for _ in 0..3 {
+            draw(cx);
+        }
+        let before = cx.debug_bounds("tab-indicator").unwrap();
+        assert_eq!(before.size.width, cx.debug_bounds("jump-tab-0").unwrap().size.width);
+
+        view.update(cx, |view, cx| {
+            view.wide = true;
+            cx.notify();
+        });
+        // Measuring the new bounds takes a frame or two; no animation time
+        // passes, so a spring would still be at the old width.
+        for _ in 0..3 {
+            draw(cx);
+        }
+        let tab = cx.debug_bounds("jump-tab-0").unwrap();
+        let after = cx.debug_bounds("tab-indicator").unwrap();
+        assert_eq!(tab.size.width, px(120.));
+        assert_eq!(after.size.width, tab.size.width, "indicator must jump");
     }
 }
