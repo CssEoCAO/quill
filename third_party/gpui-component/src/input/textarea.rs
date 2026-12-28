@@ -19,8 +19,6 @@ pub struct Textarea {
     style: StyleRefinement,
     size: Size,
     height: Option<DefiniteLength>,
-    center_line: bool,
-    focus_shown: Option<f32>,
     appearance: bool,
     bordered: bool,
     disabled: bool,
@@ -75,8 +73,6 @@ impl Textarea {
             style: StyleRefinement::default(),
             size: Size::default(),
             height: None,
-            center_line: false,
-            focus_shown: None,
             appearance: true,
             bordered: true,
             disabled: false,
@@ -95,19 +91,6 @@ impl Textarea {
 
     pub fn h(mut self, height: impl Into<DefiniteLength>) -> Self {
         self.height = Some(height.into());
-        self
-    }
-
-    /// QUILL: centre the one line in the fixed [`Self::h`]; see
-    /// [`Input::center_line`].
-    pub fn center_line(mut self, center: bool) -> Self {
-        self.center_line = center;
-        self
-    }
-
-    /// QUILL: how far the focus look shows; see [`Input::focus_shown`].
-    pub fn focus_shown(mut self, degree: f32) -> Self {
-        self.focus_shown = Some(degree);
         self
     }
 
@@ -221,8 +204,6 @@ impl Textarea {
             .role(self.role)
             .with_size(self.size)
             .when_some(self.height, |this, height| this.h(height))
-            .center_line(self.center_line)
-            .when_some(self.focus_shown, |this, degree| this.focus_shown(degree))
             .when_some(self.accessibility_id, |this, id| this.accessibility_id(id))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
             .when_some(self.context_menu_builder, |this, build| {
@@ -293,5 +274,58 @@ mod tests {
             assert!(textarea.token_hover_listener.is_some());
             Probe
         });
+    }
+
+    /// A field limited to fewer rows than its text scrolls to the last row.
+    /// The text used to keep its full height and was cut at the field's edges.
+    #[gpui::test]
+    fn auto_grow_textarea_scrolls_in_a_limited_height(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            AppContext as _, ParentElement as _, Render, ScrollDelta, ScrollEvent, div, point, px,
+        };
+
+        struct Limited(Entity<TextareaState>);
+        impl Render for Limited {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div().child(Textarea::new(&self.0).w(px(240.)).max_h(px(80.)))
+            }
+        }
+
+        cx.update(crate::init);
+        for soft_wrap in [true, false] {
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                Limited(cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(1, 10)
+                        .soft_wrap(soft_wrap)
+                        .default_value("1\n2\n3\n4\n5\n6\n7\n8")
+                }))
+            });
+            cx.run_until_parked();
+            let field = view.read_with(cx, |view, _| view.0.clone());
+            let text = field.read_with(cx, |field, _| field.text_bounds().unwrap());
+            assert!(
+                text.top() >= px(0.) && text.bottom() <= px(80.),
+                "text at {text:?} with soft_wrap({soft_wrap})"
+            );
+
+            cx.simulate_event(ScrollEvent {
+                position: text.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            field.read_with(cx, |field, _| {
+                assert_eq!(
+                    text.size.height - field.scroll_offset().y,
+                    field.line_height().unwrap() * 8.,
+                    "the last row is in view with soft_wrap({soft_wrap})"
+                );
+            });
+        }
     }
 }

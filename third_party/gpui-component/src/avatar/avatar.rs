@@ -145,11 +145,7 @@ impl RenderOnce for Avatar {
             .overflow_hidden()
             .bg(cx.theme().tokens.secondary)
             .text_color(cx.theme().background)
-            // QUILL: the app may leave the line out (`PartShape::avatar`).
-            .when(
-                cx.theme().shape.avatar == crate::theme::AvatarLine::Shown,
-                |this| this.border_1(),
-            )
+            .border_1()
             .border_color(border_color)
             .fallback(fallback())
             .when_some(self.src, |this, src| {
@@ -224,15 +220,10 @@ impl IdentityColor {
 }
 
 fn extract_text_initials(text: &str) -> String {
+    let text = text.trim();
     let mut result = text
-        .split(" ")
-        // QUILL: on Windows a word's initial may be a whole flag.
-        .flat_map(|word| {
-            #[cfg(target_os = "windows")]
-            return Some(quill_flag_font::initial(word).to_string()).filter(|i| !i.is_empty());
-            #[cfg(not(target_os = "windows"))]
-            word.chars().next().map(|c| c.to_string())
-        })
+        .split_whitespace()
+        .flat_map(|word| word.chars().next().map(|c| c.to_string()))
         .take(2)
         .collect::<Vec<String>>()
         .join("");
@@ -314,6 +305,11 @@ mod tests {
         // A multi-byte initial is still one character: a one-word name
         // takes its first two characters like an ASCII one.
         assert_eq!(extract_text_initials(&"Élodie"), "ÉL".to_string());
+        // Space around the name, or a tab or newline between its words, is
+        // not part of an initial.
+        assert_eq!(extract_text_initials(&" jason "), "JA".to_string());
+        assert_eq!(extract_text_initials(&"Jason\tLee"), "JL".to_string());
+        assert_eq!(extract_text_initials(&"Jason\nLee"), "JL".to_string());
     }
 
     /// A portrait and a landscape picture each fill the avatar, cropped to

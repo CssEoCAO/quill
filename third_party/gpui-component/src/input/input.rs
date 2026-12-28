@@ -3,18 +3,18 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, DefiniteLength, Edges, ElementId, Entity, Global, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Rems,
-    RenderOnce, Role, SharedString, StyleRefinement, Styled, TextAlign, TouchPhase, Window, div,
-    px, relative,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Rems, RenderOnce, Role,
+    SharedString, StyleRefinement, Styled, TextAlign, TouchPhase, Window, div, px, relative,
 };
 
 use crate::button::{Button, ButtonRounded, ButtonVariants as _};
 use crate::input::clear_button;
 use crate::list::{ListDelegate, ListState};
+use crate::menu::ShowContextMenu;
 use crate::native_menu::NativeMenu;
 use crate::spinner::Spinner;
 use crate::touch_selection::{EditMenuItem, TouchSelectionOverlay};
-use crate::{ActiveTheme, Colorize, v_flex};
+use crate::{ActiveTheme, v_flex};
 use crate::{IconName, Size};
 use crate::{RoleOverride, Selectable, StyledExt, h_flex};
 use crate::{Sizable, StyleSized};
@@ -27,6 +27,7 @@ use rust_i18n::t;
 use super::state::{TextInputState, sync_focused_input_registry};
 use super::{GutterStyle, InputContentType, InputState, sync_native_content_type};
 use crate::ThemeStyled as _;
+use crate::styled::DISABLED_OPACITY;
 
 /// Set when the platform draws the touch selection UI of a focused input.
 #[derive(Default)]
@@ -209,15 +210,8 @@ pub fn spelling_context_menu(
 }
 
 /// Returns `(background, foreground)` colors for input-like components.
-pub(crate) fn input_style(disabled: bool, cx: &App) -> (Hsla, Hsla) {
-    if disabled {
-        (
-            cx.theme().input.mix_oklab(cx.theme().transparent, 0.8),
-            cx.theme().muted_foreground,
-        )
-    } else {
-        (cx.theme().input_background(), cx.theme().foreground)
-    }
+pub(crate) fn input_style(cx: &App) -> (Hsla, Hsla) {
+    (cx.theme().input_background(), cx.theme().foreground)
 }
 
 /// A text input element bind to an [`InputState`].
@@ -234,8 +228,6 @@ pub struct Input {
     prefix: Option<AnyElement>,
     suffix: Option<AnyElement>,
     height: Option<DefiniteLength>,
-    center_line: bool,
-    focus_shown: Option<f32>,
     appearance: bool,
     cleanable: bool,
     mask_toggle: bool,
@@ -352,8 +344,6 @@ impl Input {
             prefix: None,
             suffix: None,
             height: None,
-            center_line: false,
-            focus_shown: None,
             appearance: true,
             cleanable: false,
             mask_toggle: false,
@@ -444,24 +434,6 @@ impl Input {
     /// Set height of the input (Multi-line only).
     pub fn h(mut self, height: impl Into<DefiniteLength>) -> Self {
         self.height = Some(height.into());
-        self
-    }
-
-    /// QUILL: centre the one line of a multi-line input given a fixed
-    /// [`Self::h`] (a search field drawn with a one-row textarea): the
-    /// editor's top and bottom padding become what the line leaves of the
-    /// height, instead of the size's own `input_py`, which leaves the line
-    /// high in a taller field and low in a shorter one.
-    pub fn center_line(mut self, center: bool) -> Self {
-        self.center_line = center;
-        self
-    }
-
-    /// QUILL: how far the focus border and ring show (`0..=1`), for an app
-    /// that animates them; the input then no longer snaps them on with
-    /// focus.
-    pub fn focus_shown(mut self, degree: f32) -> Self {
-        self.focus_shown = Some(degree);
         self
     }
 
@@ -673,14 +645,24 @@ impl Input {
         search_panel: Option<AnyElement>,
         _: &Window,
     ) -> impl IntoElement {
-        v_flex().size_full().children(search_panel).child(
-            div().relative().flex_1().child(match input_state {
-                TextInputState::Editor { state, .. } => BaseEditor::new(&state)
-                    .with_line_number_renderer(gutter_style)
-                    .into_any_element(),
-                state => state.into_any_element(),
-            }),
-        )
+        // Stretched, not `h_full`: a field limited by `max_h` has no definite
+        // height, and the text would keep its full height and be cut.
+        v_flex()
+            .w_full()
+            .self_stretch()
+            .children(search_panel)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(match input_state {
+                        TextInputState::Editor { state, .. } => BaseEditor::new(&state)
+                            .with_line_number_renderer(gutter_style)
+                            .into_any_element(),
+                        state => state.into_any_element(),
+                    }),
+            )
     }
 }
 
@@ -689,22 +671,6 @@ impl Styled for Input {
         &mut self.style
     }
 }
-
-/// The editor's top and bottom padding that centres one line in a fixed
-/// `height`, inside the border, for [`Input::center_line`]. `None` for a
-/// relative height, which has no size here.
-fn centered_line_padding(height: DefiniteLength, bordered: bool, rem: Pixels) -> Option<Pixels> {
-    let height = match height {
-        DefiniteLength::Absolute(length) => length.to_pixels(rem),
-        DefiniteLength::Fraction(_) => return None,
-    };
-    let border = if bordered { px(1.) } else { Pixels::ZERO };
-    let line = INPUT_LINE_HEIGHT.to_pixels(rem);
-    Some(((height - border * 2. - line) / 2.).max(Pixels::ZERO))
-}
-
-/// The line height of every input's text.
-const INPUT_LINE_HEIGHT: Rems = Rems(1.25);
 
 /// The text alignment of the start edge in the global layout direction.
 fn start_text_align(cx: &App) -> TextAlign {
@@ -717,6 +683,7 @@ fn start_text_align(cx: &App) -> TextAlign {
 
 impl RenderOnce for Input {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        const LINE_HEIGHT: Rems = Rems(1.25);
         // Unless the caller aligns the text, it starts on the start edge.
         let text_align = self
             .style
@@ -795,21 +762,10 @@ impl RenderOnce for Input {
                 } else {
                     (self.size.input_px(), gutter_padding)
                 };
-                let py = self
-                    .center_line
-                    .then(|| {
-                        centered_line_padding(
-                            self.height?,
-                            self.appearance && self.bordered,
-                            window.rem_size(),
-                        )
-                    })
-                    .flatten()
-                    .unwrap_or(self.size.input_py());
                 Edges {
-                    top: py,
+                    top: self.size.input_py(),
                     right,
-                    bottom: py,
+                    bottom: self.size.input_py(),
                     left,
                 }
             } else {
@@ -905,16 +861,19 @@ impl RenderOnce for Input {
             _ => px(6.),
         };
 
-        let (bg, _) = input_style(presentation.is_disabled(), cx);
         let bg = if presentation.is_code_editor() {
             cx.theme().editor_background()
         } else {
-            bg
+            cx.theme().input_background()
         };
-        let bg = if presentation.is_disabled() {
-            bg.opacity(0.5)
+        // The base fades its own text, so the frame fades part by part.
+        let (bg, border_color) = if presentation.is_disabled() {
+            (
+                bg.opacity(DISABLED_OPACITY),
+                cx.theme().input.opacity(DISABLED_OPACITY),
+            )
         } else {
-            bg
+            (bg, cx.theme().input)
         };
         let prefix = self.prefix;
         let suffix = self.suffix;
@@ -957,6 +916,9 @@ impl RenderOnce for Input {
             .focused(focused)
             .disabled(disabled)
             .track_focus(&frame_focus_handle)
+            .when(self.tab_index != 0, |this| {
+                this.tab_group().tab_index(self.tab_index)
+            })
             .when(!presentation.is_disabled(), |this| {
                 let state = state.clone();
                 this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -980,31 +942,35 @@ impl RenderOnce for Input {
                     sync_focused_input_registry(&state, window, cx);
                 }
             })
+            // Shift+F10 opens the same menu as a right click, at the caret.
+            // A focused prefix or suffix control leaves the key to its own.
+            .on_action({
+                let state = state.clone();
+                move |_: &ShowContextMenu, window, cx| {
+                    let focused = state.presentation(cx).focus_handle().is_focused(window);
+                    if !focused || !state.show_context_menu(window, cx) {
+                        cx.propagate();
+                    }
+                }
+            })
             .when(disabled, |this| {
                 this.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
             })
             .styles(|styles| {
                 styles.focused(|style| {
                     style.when(
-                        self.appearance
-                            && self.bordered
-                            && self.focus_bordered
-                            && self.focus_shown.is_none(),
+                        self.appearance && self.bordered && self.focus_bordered,
                         |style| style.border_1().border_color(cx.theme().ring),
                     )
                 })
             })
             .flex_row_dir(cx)
             .size_full()
-            .line_height(INPUT_LINE_HEIGHT)
+            .line_height(LINE_HEIGHT)
             .when(!is_multi_line, |this| {
                 this.input_px(self.size).input_py(self.size)
             })
             .input_h(self.size)
-            // QUILL: the app's own sizes (`PartShape`).
-            .when(!is_multi_line && self.appearance, |this| {
-                cx.theme().shape.field.frame(this, self.size)
-            })
             .input_text_size(self.size)
             .items_center()
             .when(presentation.is_multi_line(), |this| {
@@ -1013,12 +979,9 @@ impl RenderOnce for Input {
             })
             .when(self.appearance, |this| {
                 this.bg(bg)
-                    .rounded(match is_multi_line {
-                        true => cx.theme().radius,
-                        false => cx.theme().field_corner(),
-                    })
+                    .rounded(cx.theme().radius)
                     .when(self.bordered, |this| {
-                        this.border_1().border_color(cx.theme().input)
+                        this.border_1().border_color(border_color)
                     })
             })
             .items_center()
@@ -1028,18 +991,14 @@ impl RenderOnce for Input {
             .text_color(cx.theme().foreground)
             .refine_style(&self.style)
             .when(
-                self.appearance && self.bordered && self.focus_bordered,
-                |this| match self.focus_shown {
-                    None => this.when(focused, |this| this.focus_ring_style(window, cx)),
-                    Some(degree) => this.when(degree > 0., |this| {
-                        let rest = self.style.border_color.unwrap_or(cx.theme().input);
-                        crate::styled::focus_style_at(this, rest, degree, window, cx)
-                    }),
-                },
+                focused && self.appearance && self.bordered && self.focus_bordered,
+                |this| this.focus_ring_style(window, cx),
             )
             .children(prefix.map(|p| {
                 div()
-                    .when(presentation.is_disabled(), |this| this.opacity(0.5))
+                    .when(presentation.is_disabled(), |this| {
+                        this.opacity(DISABLED_OPACITY)
+                    })
                     .child(p)
             }))
             .when(presentation.is_multi_line(), |this| {
@@ -1061,7 +1020,9 @@ impl RenderOnce for Input {
                         .gap(gap_x)
                         .items_center()
                         .cursor_default()
-                        .when(presentation.is_disabled(), |this| this.opacity(0.5))
+                        .when(presentation.is_disabled(), |this| {
+                            this.opacity(DISABLED_OPACITY)
+                        })
                         .when(presentation.is_loading(), |this| {
                             this.child(Spinner::new().color(cx.theme().muted_foreground))
                         })
@@ -1094,13 +1055,16 @@ impl RenderOnce for Input {
                         .children(overlays.floating),
                 )
             })
-            .when_some(list_popup, |this, popup| popup.attach(this, window, cx))
+            .when_some(list_popup, |this, popup| popup.attach(this, cx))
             .when_some(paste_handler, |this, handler| {
+                let state = state.clone();
                 this.capture_action(move |_: &gpui_base::input::Paste, window, cx| {
-                    if let Some(clipboard) = cx.read_from_clipboard() {
-                        if handler(&clipboard, window, cx) {
-                            cx.stop_propagation();
-                        }
+                    // The fields in its popovers and search panel paste for themselves.
+                    if state.presentation(cx).focus_handle().is_focused(window)
+                        && let Some(clipboard) = cx.read_from_clipboard()
+                        && handler(&clipboard, window, cx)
+                    {
+                        cx.stop_propagation();
                     }
                 })
             })
@@ -1276,6 +1240,61 @@ mod tests {
             assert_eq!(start_text_align(cx), TextAlign::Left);
             LayoutDirection::Rtl.set_global(cx);
             assert_eq!(start_text_align(cx), TextAlign::Right);
+        });
+    }
+
+    /// Tab visits an unindexed field first and keeps the suffix with its field.
+    #[gpui::test]
+    fn tab_visits_the_fields_by_their_tab_index(cx: &mut gpui::TestAppContext) {
+        use crate::input::{Editor, EditorState, Textarea, TextareaState};
+        use gpui::{AppContext as _, Entity, Focusable as _, Render};
+
+        struct Form {
+            unindexed: Entity<InputState>,
+            input: Entity<InputState>,
+            textarea: Entity<TextareaState>,
+            editor: Entity<EditorState>,
+            suffix: gpui::FocusHandle,
+        }
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(Editor::new(&self.editor).tab_index(3))
+                    .child(Textarea::new(&self.textarea).tab_index(2))
+                    .child(
+                        Input::new(&self.input)
+                            .tab_index(1)
+                            .suffix(div().id("suffix").track_focus(&self.suffix)),
+                    )
+                    .child(Input::new(&self.unindexed))
+            }
+        }
+
+        cx.update(crate::init);
+        let (form, cx) = cx.add_window_view(|window, cx| Form {
+            unindexed: cx.new(|cx| InputState::new(window, cx)),
+            input: cx.new(|cx| InputState::new(window, cx)),
+            textarea: cx.new(|cx| TextareaState::new(window, cx)),
+            editor: cx.new(|cx| EditorState::new(window, cx)),
+            suffix: cx.focus_handle().tab_stop(true),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let handles = form.read_with(cx, |form, cx| {
+            [
+                form.unindexed.focus_handle(cx),
+                form.input.focus_handle(cx),
+                form.suffix.clone(),
+                form.textarea.focus_handle(cx),
+                form.editor.focus_handle(cx),
+            ]
+        });
+
+        cx.update(|window, cx| {
+            for (ix, handle) in handles.iter().enumerate() {
+                window.focus_next(cx);
+                assert!(handle.is_focused(window), "tab {} is out of order", ix + 1);
+            }
         });
     }
 

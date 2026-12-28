@@ -2,14 +2,17 @@ use std::{rc::Rc, time::Duration};
 
 use crate::{
     ActiveTheme, Disableable, IconName, RoleOverride, Selectable, Sizable, Size, Theme,
-    icon::IconNamed, styled::is_focus_visible, text::Text, tooltip::ComponentTooltip, v_flex,
+    icon::IconNamed,
+    styled::{DISABLED_OPACITY, disabled_on_fill, is_focus_visible},
+    text::Text,
+    tooltip::ComponentTooltip,
+    v_flex,
 };
 use crate::{StyleSized as _, StyledExt as _, ThemeStyled as _};
 use gpui::{
-    AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels,
-    RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, relative, rems, svg,
+    AnyElement, App, Background, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Window, div, prelude::FluentBuilder as _, px, relative, rems, svg,
 };
 use gpui_base::{CheckboxIndicator, CheckboxState, LogicalStyledExt as _, spring};
 
@@ -207,8 +210,6 @@ impl Sizable for Checkbox {
 pub(crate) fn checkbox_check_icon(
     id: ElementId,
     size: Size,
-    // QUILL: the size of an indicator with a size of its own.
-    own: Option<Pixels>,
     mark: Option<IconName>,
     disabled: bool,
     window: &mut Window,
@@ -237,7 +238,7 @@ pub(crate) fn checkbox_check_icon(
         cx,
     );
     let color = if disabled {
-        cx.theme().primary_foreground.opacity(0.5)
+        disabled_on_fill(cx.theme().primary_foreground, cx)
     } else {
         cx.theme().primary_foreground
     };
@@ -253,8 +254,6 @@ pub(crate) fn checkbox_check_icon(
             Size::Large => this.size_3p5(),
             _ => this.size_3(),
         })
-        // As far from the edge as in the kit's 16 px indicator.
-        .when_some(own, |this, own| this.size((own - px(4.)).max(px(1.))))
         .text_color(color)
         .when(opacity > 0., |this| {
             this.path(crate::resolve_icon_path(path, cx))
@@ -289,13 +288,8 @@ impl RenderOnce for Checkbox {
             // A custom size sets no text size, so keep its previous gap.
             Size::Size(_) => (1., 1.),
         };
-        // QUILL: the app's own size (`PartShape`), and the label moved down
-        // beside a mark higher than its line.
-        let own = cx.theme().shape.check.size.filter(|_| self.size == Size::Medium);
-        let indicator_rem = own.map_or(indicator_rem, |size| size / px(16.));
         let indicator_size = rems(indicator_rem);
         let indicator_offset = rems(((label_rem * 1.25 - indicator_rem) * 0.5).max(0.));
-        let label_offset = own.map(|_| rems(((indicator_rem - label_rem * 1.25) * 0.5).max(0.)));
 
         let base = self.base;
         let children = self.children;
@@ -311,29 +305,18 @@ impl RenderOnce for Checkbox {
 
         let unchecked_border = unchecked_border_color(cx.theme());
         let checked_color = cx.theme().primary;
-        let disabled_indicator_color = if filled {
-            checked_color.opacity(0.5)
+        let (disabled_border, disabled_bg): (_, Background) = if filled {
+            (cx.theme().transparent, cx.theme().tokens.primary.into())
         } else {
-            unchecked_border.opacity(0.5)
+            (
+                unchecked_border.opacity(DISABLED_OPACITY),
+                cx.theme().input_background().into(),
+            )
         };
-        let radius = cx
-            .theme()
-            .shape
-            .check
-            .corner
-            .unwrap_or(cx.theme().radius.min(px(4.)));
-        let disabled_text_color = cx.theme().muted_foreground;
-        let instance_style = self.style.clone();
+        let radius = cx.theme().radius.min(px(4.));
         base.role(self.role)
             .state(state)
             .disabled(self.disabled)
-            .styles(|styles| {
-                styles.disabled(|style| {
-                    style
-                        .text_color(disabled_text_color)
-                        .refine_style(&instance_style)
-                })
-            })
             .tab_stop(self.tab_stop)
             .tab_index(self.tab_index)
             .track_focus(&focus_handle)
@@ -391,14 +374,13 @@ impl RenderOnce for Checkbox {
                             })
                             .disabled(|style| {
                                 style
-                                    .border_color(disabled_indicator_color)
-                                    .when(filled, |style| style.bg(disabled_indicator_color))
+                                    .border_color(disabled_border)
+                                    .bg(disabled_bg.opacity(DISABLED_OPACITY))
                             })
                     })
                     .child(checkbox_check_icon(
                         self.id,
                         self.size,
-                        own,
                         match state {
                             CheckboxState::Checked => Some(IconName::Check),
                             CheckboxState::Indeterminate => Some(IconName::Minus),
@@ -414,18 +396,15 @@ impl RenderOnce for Checkbox {
                     v_flex()
                         .flex_1()
                         .overflow_hidden()
-                        .when_some(label_offset, |this, down| this.mt(down))
                         .line_height(relative(1.25))
                         .gap_1()
+                        .when(self.disabled, |this| this.opacity(DISABLED_OPACITY))
                         .map(|this| {
                             if let Some(label) = self.label {
                                 this.child(
                                     div()
                                         .size_full()
                                         .text_color(cx.theme().foreground)
-                                        .when(self.disabled, |this| {
-                                            this.text_color(cx.theme().muted_foreground)
-                                        })
                                         .child(label),
                                 )
                             } else {

@@ -8,7 +8,7 @@ use crate::{
     h_flex,
     select::Caret,
     spinner::Spinner,
-    styled::{FocusLine, focus_style, is_focus_visible},
+    styled::{DISABLED_OPACITY, FocusLine, disabled_on_fill, focus_style, is_focus_visible},
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
 use gpui::{
@@ -200,9 +200,6 @@ impl ButtonVariant {
     }
 }
 
-/// QUILL: how much of the text's color a ripple has.
-const RIPPLE: f32 = 0.18;
-
 /// A Button element.
 #[derive(IntoElement)]
 pub struct Button {
@@ -222,8 +219,7 @@ pub struct Button {
     toggled: Option<bool>,
     expanded: Option<bool>,
     aria_selected: Option<bool>,
-    has_popup: Option<gpui::accesskit::HasPopup>,
-    position_in_set: Option<usize>,
+    active_descendant: bool,
     role: RoleOverride,
     variant: ButtonVariant,
     rounded: ButtonRounded,
@@ -279,8 +275,7 @@ impl Button {
             toggled: None,
             expanded: None,
             aria_selected: None,
-            has_popup: None,
-            position_in_set: None,
+            active_descendant: false,
             role: RoleOverride::default(),
             variant: ButtonVariant::default(),
             rounded: ButtonRounded::Medium,
@@ -537,15 +532,9 @@ impl Button {
         self
     }
 
-    /// Expose the popup type controlled by this button to assistive technology.
-    pub fn aria_has_popup(mut self, has_popup: gpui::accesskit::HasPopup) -> Self {
-        self.has_popup = Some(has_popup);
-        self
-    }
-
-    /// Expose the 1-based position of this button in its set to assistive technology.
-    pub fn aria_position_in_set(mut self, position: usize) -> Self {
-        self.position_in_set = Some(position);
+    /// Mark the button as its focused container's highlighted child, so a screen reader reads it.
+    pub(crate) fn active_descendant(mut self, active: bool) -> Self {
+        self.active_descendant = active;
         self
     }
 
@@ -693,16 +682,7 @@ impl InteractiveElement for Button {
 
 impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let shape = cx.theme().shape.button;
-        // QUILL: at the foot of a dialog a button may be a word alone.
-        let word = super::word_at_foot(self.variant, cx);
-        let style: ButtonVariant = word.unwrap_or(self.variant);
-        let outline = self.outline && word.is_none();
-        // QUILL: the app's own space beside the text gives way where the
-        // foot of a dialog has no room for all of its buttons.
-        let gives = super::in_foot()
-            .then(|| shape.space_that_gives(self.size, self.compact))
-            .flatten();
+        let style: ButtonVariant = self.variant;
         let interactive = self.interactive();
         let hoverable = self.hoverable();
         let disabled = self.disabled;
@@ -717,13 +697,28 @@ impl RenderOnce for Button {
         let mut base = self.base;
         let children = self.children;
         let instance_style = base.style().clone();
-        let normal_style = style.normal(outline, cx);
-        let selected_style = style.selected(outline, cx);
-        let disabled_style = style.disabled(outline, cx);
+        let normal_style = style.normal(self.outline, cx);
+        let selected_style = style.selected(self.outline, cx);
+        let mut disabled_style = style.disabled(self.outline, selected, cx);
+        if instance_style.background.is_some() {
+            // The caller's fill stays as it is, so the text has to show the state.
+            let enabled = if selected {
+                &selected_style
+            } else {
+                &normal_style
+            };
+            disabled_style.fg = enabled.fg.opacity(DISABLED_OPACITY);
+        }
         let icon_size = self.icon_size.unwrap_or_else(|| match self.size {
             Size::Size(v) => Size::Size(v * 0.75),
             _ => self.size,
         });
+        let caret_color = if disabled {
+            disabled_style.fg
+        } else {
+            normal_style.fg
+        }
+        .opacity(0.75);
         let has_content = self.icon.is_some() || self.label.is_some() || !children.is_empty();
         // Only borderless variants use this; the others tint their border.
         let focus_line = if style.no_padding() {
@@ -744,7 +739,7 @@ impl RenderOnce for Button {
 
         let rounding = match self.rounded {
             ButtonRounded::Small => cx.theme().radius * 0.5,
-            ButtonRounded::Medium => shape.corner.unwrap_or(cx.theme().radius),
+            ButtonRounded::Medium => cx.theme().radius,
             ButtonRounded::Large => cx.theme().radius * 2.0,
             ButtonRounded::Size(px) => px,
             ButtonRounded::None => Pixels::ZERO,
@@ -792,7 +787,6 @@ impl RenderOnce for Button {
                             .px_3()
                             .when(self.compact, |this| this.min_w_8().px_2()),
                     }
-                    .map(|this| shape.frame(this, self.size, self.compact, gives))
                 }
             })
             .when(border_corners.top_left, |this| this.rounded_tl(rounding))
@@ -801,7 +795,7 @@ impl RenderOnce for Button {
             .when(border_corners.bottom_right, |this| {
                 this.rounded_br(rounding)
             })
-            .when(style.is_default() || outline, |this| {
+            .when(self.variant.is_default() || self.outline, |this| {
                 this.when(border_edges.left, |this| this.border_l_1())
                     .when(border_edges.right, |this| this.border_r_1())
                     .when(border_edges.top, |this| this.border_t_1())
@@ -816,7 +810,7 @@ impl RenderOnce for Button {
                     // to the pointer, it is not waiting for another click.
                     .when(interactive, |this| {
                         this.when_some(hover_group, |this, group| {
-                            let idle_bg = style.hovered(outline, cx).bg.opacity(0.5);
+                            let idle_bg = style.hovered(self.outline, cx).bg.opacity(0.5);
                             this.when(hover_group_held, |this| this.bg(idle_bg))
                                 .group_hover(group, |this| this.bg(idle_bg))
                         })
@@ -829,7 +823,7 @@ impl RenderOnce for Button {
                         let this = if selected {
                             this
                         } else {
-                            let active_style = style.active(outline, cx);
+                            let active_style = style.active(self.outline, cx);
                             this.bg(active_style.bg)
                                 .border_color(active_style.border)
                                 .text_color(active_style.fg)
@@ -841,15 +835,6 @@ impl RenderOnce for Button {
                     })
                 },
             )
-            // QUILL: a wave in the text's color in place of the pressed fill.
-            .when_some(
-                cx.theme()
-                    .shape
-                    .press
-                    .ripple(style.hovered(outline, cx).fg.opacity(RIPPLE))
-                    .filter(|_| interactive && !selected),
-                |this, ripple| this.press_ripple(ripple),
-            )
             .hover(|this| {
                 // Always register the hover style: GPUI only refreshes the cached
                 // hover state while one is present. If a selected button skipped it,
@@ -857,7 +842,7 @@ impl RenderOnce for Button {
                 if !interactive || selected {
                     return this;
                 }
-                let hover_style = style.hovered(outline, cx);
+                let hover_style = style.hovered(self.outline, cx);
                 this.bg(hover_style.bg)
                     .border_color(hover_style.border)
                     .text_color(hover_style.fg)
@@ -865,16 +850,19 @@ impl RenderOnce for Button {
             .line_height(relative(1.25))
             .refine_style(&instance_style);
 
-        // The explicit name wins, then the visible label. Without either or custom
-        // children (an icon-only button), a non-empty tooltip becomes the name;
-        // otherwise a tooltip only describes the button when it adds information
-        // beyond the resolved name.
-        let (accessibility_label, description) = super::resolve_tooltip_a11y(
-            self.accessibility_label,
-            self.label.clone(),
-            !children.is_empty(),
-            self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone()),
-        );
+        // The explicit name wins, then the visible label. An icon-only button
+        // has neither, so its tooltip becomes the name, as it does for Toggle
+        // and as an HTML `title` is the last-resort name; a named button keeps
+        // the tooltip as its description.
+        let tooltip = self.tooltip.as_ref().map(|(tooltip, _)| tooltip.clone());
+        let (accessibility_label, description) = match self
+            .accessibility_label
+            .clone()
+            .or_else(|| self.label.clone())
+        {
+            Some(label) => (Some(label), tooltip),
+            None => (tooltip, None),
+        };
         // A loading button with no icon shows the spinner where an icon would sit.
         let icon = self.icon.or_else(|| {
             self.loading.then(|| {
@@ -894,14 +882,12 @@ impl RenderOnce for Button {
             .items_center()
             .justify_center()
             .button_text_size(self.size)
-            .map(|this| shape.text(this, self.size))
             .map(|this| match self.size {
                 Size::XSmall => this.gap_1(),
                 Size::Small => this.gap_1(),
                 _ => this.gap_2(),
             })
             .refine_style(&self.content_style)
-            .children(gives.map(crate::theme::ButtonShape::giving_space))
             .when_some(icon, |this, icon| {
                 this.child(
                     icon.loading_icon(self.loading_icon)
@@ -913,18 +899,15 @@ impl RenderOnce for Button {
                 this.child(
                     div()
                         .min_w_0()
-                        // QUILL: the space beside it goes first.
-                        .when(gives.is_some(), |this| this.flex_shrink_0())
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .child(label),
                 )
             })
             .children(children)
-            .children(gives.map(crate::theme::ButtonShape::giving_space))
             .when(self.dropdown_caret, |this| {
                 this.when(has_content, |this| this.justify_between())
-                    .child(Caret::new(self.size).text_color(normal_style.fg.opacity(0.75)))
+                    .child(Caret::new(self.size).text_color(caret_color))
             });
         root.role(self.role.resolve(|| {
             if self.variant.is_link() {
@@ -951,6 +934,7 @@ impl RenderOnce for Button {
                         .bg(disabled_style.bg)
                         .text_color(disabled_style.fg)
                         .border_color(disabled_style.border)
+                        .when(disabled_style.underline, |style| style.text_decoration_1())
                         .shadow_none()
                         .refine_style(&instance_style)
                 })
@@ -972,12 +956,7 @@ impl RenderOnce for Button {
         .when_some(self.aria_selected, |this, selected| {
             this.aria_selected(selected)
         })
-        .when_some(self.has_popup, |this, has_popup| {
-            this.aria_has_popup(has_popup)
-        })
-        .when_some(self.position_in_set, |this, position| {
-            this.aria_position_in_set(position)
-        })
+        .when(self.active_descendant, |this| this.aria_active_descendant())
         .track_focus(&focus_handle)
         .tab_index(self.tab_index)
         .tab_stop(self.tab_stop)
@@ -1488,52 +1467,29 @@ impl ButtonVariant {
         }
     }
 
-    fn disabled(&self, outline: bool, cx: &mut App) -> ButtonVariantStyle {
-        let bg = match self {
-            Self::Default | Self::Link | Self::Ghost | Self::Text => cx.theme().transparent.into(),
-            Self::Primary => cx.theme().tokens.button_primary.background.opacity(0.15),
-            Self::Danger => cx.theme().tokens.button_danger.background.opacity(0.15),
-            Self::Warning => cx.theme().tokens.button_warning.background.opacity(0.15),
-            Self::Success => cx.theme().tokens.button_success.background.opacity(0.15),
-            Self::Info => cx.theme().tokens.button_info.background.opacity(0.15),
-            Self::Secondary => cx.theme().tokens.button_secondary.background.opacity(1.5),
-            Self::Custom(style) => style.color.opacity(0.15).into(),
-        };
-        let fg = cx.theme().muted_foreground.opacity(0.5);
-        let (bg, border) = if outline {
-            (
-                self.outline_background(ButtonStyleState::Normal, cx)
-                    .opacity(0.5),
-                self.border_color(true, cx).opacity(0.5),
-            )
-        } else if let Self::Default = self {
-            (
-                cx.theme().input_background().opacity(0.5).into(),
-                cx.theme().input.opacity(0.5),
-            )
+    fn disabled(&self, outline: bool, selected: bool, cx: &mut App) -> ButtonVariantStyle {
+        let style = if selected {
+            self.selected(outline, cx)
         } else {
-            let border = match self {
-                Self::Primary => cx.theme().button_primary.opacity(0.15),
-                Self::Secondary => cx.theme().button_secondary.opacity(1.5),
-                Self::Danger => cx.theme().button_danger.opacity(0.15),
-                Self::Warning => cx.theme().button_warning.opacity(0.15),
-                Self::Success => cx.theme().button_success.opacity(0.15),
-                Self::Info => cx.theme().button_info.opacity(0.15),
-                Self::Custom(style) => style.color.opacity(0.15),
-                Self::Default | Self::Link | Self::Ghost | Self::Text => cx.theme().transparent,
-            };
-            (bg, border)
+            self.normal(outline, cx)
         };
-
-        let underline = self.underline(cx);
-        let shadow = false;
+        // Only these variants have a border that differs from their fill.
+        let border = if outline || self.is_default() {
+            style.border.opacity(DISABLED_OPACITY)
+        } else {
+            cx.theme().transparent
+        };
 
         ButtonVariantStyle {
-            bg,
+            fg: if style.bg.is_transparent() {
+                style.fg.opacity(DISABLED_OPACITY)
+            } else {
+                disabled_on_fill(style.fg, cx)
+            },
+            bg: style.bg.opacity(DISABLED_OPACITY),
             border,
-            fg,
-            underline,
-            shadow,
+            shadow: false,
+            ..style
         }
     }
 }
@@ -2456,7 +2412,7 @@ mod tests {
             crate::Theme::global_mut(cx).apply_config(&std::rc::Rc::new(config));
 
             assert_eq!(
-                ButtonVariant::Primary.disabled(true, cx).bg,
+                ButtonVariant::Primary.disabled(true, false, cx).bg,
                 cx.theme()
                     .tokens
                     .primary
@@ -2465,7 +2421,7 @@ mod tests {
                     .opacity(0.5)
             );
             assert_eq!(
-                ButtonVariant::Danger.disabled(true, cx).bg,
+                ButtonVariant::Danger.disabled(true, false, cx).bg,
                 cx.theme()
                     .tokens
                     .danger
@@ -2474,12 +2430,37 @@ mod tests {
                     .opacity(0.5)
             );
             assert_ne!(
-                ButtonVariant::Danger.disabled(true, cx).bg,
+                ButtonVariant::Danger.disabled(true, false, cx).bg,
                 cx.theme().input_background().opacity(0.5).into()
             );
             assert_ne!(
-                ButtonVariant::Danger.disabled(true, cx).bg,
+                ButtonVariant::Danger.disabled(true, false, cx).bg,
                 cx.theme().tokens.button_danger.background.opacity(0.15)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_disabled_button_fades_its_enabled_look(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.add_empty_window();
+        window.update(|_, cx| {
+            for selected in [false, true] {
+                let enabled = if selected {
+                    ButtonVariant::Primary.selected(false, cx)
+                } else {
+                    ButtonVariant::Primary.normal(false, cx)
+                };
+                let disabled = ButtonVariant::Primary.disabled(false, selected, cx);
+                assert_eq!(disabled.bg, enabled.bg.opacity(0.5));
+                assert_eq!(disabled.fg.a, 1., "the fill shows through the text");
+                assert!(disabled.border.is_transparent());
+            }
+
+            let ghost = ButtonVariant::Ghost.normal(false, cx).fg;
+            assert_eq!(
+                ButtonVariant::Ghost.disabled(false, false, cx).fg,
+                ghost.opacity(0.5)
             );
         });
     }

@@ -84,8 +84,6 @@ pub mod notification;
 pub mod pagination;
 pub mod plot;
 pub mod popover;
-pub mod popover_glass;
-pub mod popover_shape;
 pub mod progress;
 pub mod questionnaire;
 pub mod radio;
@@ -161,6 +159,7 @@ pub fn init(cx: &mut App) {
     sheet::init(cx);
     dialog::init(cx);
     list::init(cx);
+    searchable_list::keyboard::init(cx);
     command::init(cx);
     carousel::init(cx);
     notification::init(cx);

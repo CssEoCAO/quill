@@ -22,16 +22,13 @@ use std::{
 mod color;
 mod mono_font;
 mod motion;
-mod part_shape;
 mod registry;
 mod schema;
 mod system_font;
 mod theme_color;
 
 pub use color::*;
-pub use mono_font::{installed_font_names, prefetch_installed_font_names};
 pub use motion::*;
-pub use part_shape::*;
 pub use registry::*;
 pub use schema::*;
 pub use theme_color::*;
@@ -59,10 +56,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_title_bar_height() -> Pixels {
-    crate::TITLE_BAR_HEIGHT
-}
-
 /// The radius that rounds a shape as far as its own size allows, giving a
 /// circle or a pill. Any value past half the shorter side is clamped by the
 /// renderer, so this is simply "as round as it goes".
@@ -85,18 +78,8 @@ fn plot_appear_easing(t: f32) -> f32 {
     1. - (1. - t).powi(4)
 }
 
-/// QUILL: how much wider a thumb of the app's own width is under the pointer,
-/// as the kit's own grows from 6 to 8.
-const SCROLLBAR_THUMB_GROWS: Pixels = px(2.);
-
 /// How long the scrollbar stays visible after the last scroll, drag, or hover.
 const SCROLLBAR_IDLE: Duration = Duration::from_secs(2);
-/// How long the scrollbar takes to appear.
-const SCROLLBAR_ENTER: Duration = Duration::from_millis(300);
-/// How long the scrollbar takes to fade away once the idle hold expires.
-const SCROLLBAR_EXIT: Duration = Duration::from_millis(500);
-/// How long the thumb takes to reach its hovered or resting width.
-const SCROLLBAR_EXPAND: Duration = Duration::from_millis(300);
 
 /// The resting thumb width on iOS and Android, matching the 3pt indicator
 /// those platforms draw. Hover and drag keep Base's desktop widths, so a
@@ -140,12 +123,18 @@ fn plot_motion(motion: &MotionTokens) -> gpui_base::PlotMotion {
 ///
 /// Scrolling and track hover reveal a scrollbar by fading it in place. In hover
 /// mode, pointing at the thumb slides it in from the nearest edge as it fades.
-fn scrollbar_motion(mode: ScrollbarMode) -> gpui_base::ScrollbarMotion {
+///
+/// The timing comes from the motion tokens, so an application that changes
+/// them changes the scrollbar with everything else. It appears on the fast
+/// tier and fades out and widens its thumb on the normal one: macOS shows
+/// overlay scrollers at once and fades them out in about a fifth of a second.
+/// The idle hold before the fade is not motion and stays [`SCROLLBAR_IDLE`].
+fn scrollbar_motion(mode: ScrollbarMode, motion: &MotionTokens) -> gpui_base::ScrollbarMotion {
     gpui_base::ScrollbarMotion::default()
         .with_idle(SCROLLBAR_IDLE)
-        .with_enter(SCROLLBAR_ENTER)
-        .with_exit(SCROLLBAR_EXIT)
-        .with_expand(SCROLLBAR_EXPAND)
+        .with_enter(motion.duration_fast)
+        .with_exit(motion.duration_normal)
+        .with_expand(motion.duration_normal)
         .with_entrance(gpui_base::ScrollbarEntrance::Fade)
         .with_thumb_hover_entrance(match mode {
             ScrollbarMode::Scrolling | ScrollbarMode::Always => gpui_base::ScrollbarEntrance::Fade,
@@ -153,14 +142,41 @@ fn scrollbar_motion(mode: ScrollbarMode) -> gpui_base::ScrollbarMotion {
         })
 }
 
-/// Windows reveals auto-hidden scrollbars on hover and otherwise always shows
-/// them; macOS reveals auto-hidden ones only while scrolling.
-fn system_scrollbar_mode(auto_hide: bool, is_windows: bool) -> ScrollbarMode {
-    match (auto_hide, is_windows) {
-        (true, true) => ScrollbarMode::Hover,
-        (true, false) => ScrollbarMode::Scrolling,
-        (false, true) => ScrollbarMode::Always,
-        (false, false) => ScrollbarMode::Hover,
+/// The platform whose scrollbar convention [`Theme::sync_scrollbar_appearance`]
+/// follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollbarConvention {
+    /// Overlay scrollers appear while scrolling; legacy scrollers, chosen by
+    /// "Show scroll bars: Always" or a connected mouse, are always shown.
+    MacOs,
+    /// Auto-hidden scrollbars appear on hover; otherwise they are always shown.
+    Windows,
+    /// Any other platform: auto-hidden scrollbars appear while scrolling,
+    /// others on hover.
+    Other,
+}
+
+impl ScrollbarConvention {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Maps the system's auto-hide setting to the platform's scrollbar mode.
+fn system_scrollbar_mode(auto_hide: bool, convention: ScrollbarConvention) -> ScrollbarMode {
+    match (convention, auto_hide) {
+        (ScrollbarConvention::MacOs, true) => ScrollbarMode::Scrolling,
+        (ScrollbarConvention::MacOs, false) => ScrollbarMode::Always,
+        (ScrollbarConvention::Windows, true) => ScrollbarMode::Hover,
+        (ScrollbarConvention::Windows, false) => ScrollbarMode::Always,
+        (ScrollbarConvention::Other, true) => ScrollbarMode::Scrolling,
+        (ScrollbarConvention::Other, false) => ScrollbarMode::Hover,
     }
 }
 
@@ -213,6 +229,12 @@ pub struct Theme {
     pub radius_lg: Pixels,
     /// Corner radius of client-decorated windows, default 0 (square).
     pub window_radius: Pixels,
+    /// Draw the shadow of custom buttons that ask for one, see
+    /// [`ButtonCustomVariant::shadow`](crate::button::ButtonCustomVariant::shadow),
+    /// default is true. Menus, notifications and other popups keep their own
+    /// shadow.
+    ///
+    /// When false, [`Theme::shadow_tokens`] is also empty.
     pub shadow: bool,
     /// Whether focused controls draw a ring outside their border, default true.
     ///
@@ -227,16 +249,6 @@ pub struct Theme {
     /// Show the scrollbar mode, default: Scrolling
     #[serde(alias = "scrollbar_show")]
     pub scrollbar_mode: ScrollbarMode,
-    /// How tall every [`crate::TitleBar`] is drawn, default
-    /// [`crate::TITLE_BAR_HEIGHT`]. A dialog's backdrop leaves it alone, and
-    /// sheets and notifications keep clear of it: change it with
-    /// [`Theme::set_title_bar_height`], which moves them too.
-    #[serde(skip, default = "default_title_bar_height")]
-    pub title_bar_height: Pixels,
-    /// QUILL: sizes and corners of the kit's parts, by default the kit's
-    /// own. After a change to its scrollbar call [`Theme::sync_base`].
-    #[serde(skip)]
-    pub shape: PartShape,
     /// The notification setting.
     #[serde(skip)]
     pub notification: NotificationSettings,
@@ -291,16 +303,6 @@ impl Theme {
     #[inline(always)]
     pub fn global_mut(cx: &mut App) -> &mut Theme {
         cx.global_mut::<Theme>()
-    }
-
-    /// Draws title bars `height` tall. The sheet's top margin and the
-    /// notifications' top margin, which clear the title bar, move by the same
-    /// amount, so a margin the app set itself keeps its distance from the bar.
-    pub fn set_title_bar_height(&mut self, height: Pixels) {
-        let shift = height - self.title_bar_height;
-        self.title_bar_height = height;
-        self.sheet.margin_top += shift;
-        self.notification.margins.top += shift;
     }
 
     /// Edits the global theme and keeps every copy of it in step.
@@ -428,7 +430,7 @@ impl Theme {
     pub fn sync_scrollbar_appearance(cx: &mut App) {
         let mode = system_scrollbar_mode(
             cx.should_auto_hide_scrollbars(),
-            cfg!(target_os = "windows"),
+            ScrollbarConvention::current(),
         );
         Self::set_scrollbar_mode(mode, cx);
     }
@@ -469,33 +471,18 @@ impl Theme {
             gpui_base::ThemeAppearance::Light
         };
         theme.tokens = self.semantic_tokens();
-        let thumb = self.shape.scrollbar;
-        let radius = thumb.corner.unwrap_or(self.radius);
-        // The track is what takes the pointer: as wide as the thumb reaches.
-        let reach = (thumb.width.is_some() || thumb.inset.is_some()).then(|| {
-            let width = thumb
-                .width
-                .map_or(SCROLLBAR_THUMB_ACTIVE_WIDTH, |width| width + SCROLLBAR_THUMB_GROWS);
-            (width + thumb.inset.unwrap_or(SCROLLBAR_THUMB_INSET)).max(gpui_base::Scrollbar::width())
-        });
         theme.scrollbar = gpui_base::ScrollbarTheme::new()
             .with_mode(self.scrollbar_mode)
-            .with_motion(scrollbar_motion(self.scrollbar_mode))
+            .with_motion(scrollbar_motion(self.scrollbar_mode, &self.motion))
             .with_styles(
                 gpui_base::ScrollbarStyles::default()
-                    .track(|style| {
-                        style
-                            .bg(self.scrollbar)
-                            .when_some(reach, |style, reach| style.width(reach))
-                    })
+                    .track(|style| style.bg(self.scrollbar))
                     .track_hover(|style| style.bg(self.scrollbar))
                     .track_active(|style| style.bg(self.scrollbar).border_color(self.border))
                     .thumb(|style| {
                         style
                             .bg(self.tokens.scrollbar_thumb)
-                            .radius(radius)
-                            .when_some(thumb.width, |style, width| style.width(width))
-                            .when_some(thumb.inset, |style, inset| style.inset(inset))
+                            .radius(self.radius)
                             .when(gpui_base::is_mobile(), |style| {
                                 style
                                     .width(MOBILE_SCROLLBAR_THUMB_WIDTH)
@@ -506,11 +493,7 @@ impl Theme {
                     .thumb_hover(|style| {
                         style
                             .bg(self.tokens.scrollbar_thumb_hover)
-                            .radius(radius)
-                            .when_some(thumb.width, |style, width| {
-                                style.width(width + SCROLLBAR_THUMB_GROWS)
-                            })
-                            .when_some(thumb.inset, |style, inset| style.inset(inset))
+                            .radius(self.radius)
                             .when(gpui_base::is_mobile(), |style| {
                                 style
                                     .width(SCROLLBAR_THUMB_HOVER_WIDTH)
@@ -520,11 +503,7 @@ impl Theme {
                     .thumb_active(|style| {
                         style
                             .bg(self.tokens.scrollbar_thumb_hover)
-                            .radius(radius)
-                            .when_some(thumb.width, |style, width| {
-                                style.width(width + SCROLLBAR_THUMB_GROWS)
-                            })
-                            .when_some(thumb.inset, |style, inset| style.inset(inset))
+                            .radius(self.radius)
                             .when(gpui_base::is_mobile(), |style| {
                                 style
                                     .width(SCROLLBAR_THUMB_ACTIVE_WIDTH)
@@ -761,7 +740,7 @@ impl Theme {
 mod semantic_token_tests {
     use gpui::{Hsla, IsZero as _, px};
 
-    use super::{RADIUS_FULL, ScrollbarMode, Theme, system_scrollbar_mode};
+    use super::{RADIUS_FULL, ScrollbarConvention, ScrollbarMode, Theme, system_scrollbar_mode};
 
     #[test]
     fn semantic_colors_are_a_live_projection_of_legacy_fields() {
@@ -835,10 +814,14 @@ mod semantic_token_tests {
 
     #[test]
     fn system_scrollbar_mode_follows_the_platform_convention() {
-        assert_eq!(system_scrollbar_mode(true, true), ScrollbarMode::Hover);
-        assert_eq!(system_scrollbar_mode(false, true), ScrollbarMode::Always);
-        assert_eq!(system_scrollbar_mode(true, false), ScrollbarMode::Scrolling);
-        assert_eq!(system_scrollbar_mode(false, false), ScrollbarMode::Hover);
+        use ScrollbarConvention::{MacOs, Other, Windows};
+
+        assert_eq!(system_scrollbar_mode(true, MacOs), ScrollbarMode::Scrolling);
+        assert_eq!(system_scrollbar_mode(false, MacOs), ScrollbarMode::Always);
+        assert_eq!(system_scrollbar_mode(true, Windows), ScrollbarMode::Hover);
+        assert_eq!(system_scrollbar_mode(false, Windows), ScrollbarMode::Always);
+        assert_eq!(system_scrollbar_mode(true, Other), ScrollbarMode::Scrolling);
+        assert_eq!(system_scrollbar_mode(false, Other), ScrollbarMode::Hover);
     }
 
     #[test]
@@ -850,22 +833,6 @@ mod semantic_token_tests {
         assert!(shadows.sm.is_empty());
         assert!(shadows.md.is_empty());
         assert!(shadows.lg.is_empty());
-    }
-
-    #[test]
-    fn a_shorter_title_bar_moves_sheets_and_notifications_up_with_it() {
-        let mut theme = Theme::default();
-        let sheet = theme.sheet.margin_top;
-        let notifications = theme.notification.margins.top;
-        assert_eq!(theme.title_bar_height, crate::TITLE_BAR_HEIGHT);
-
-        theme.set_title_bar_height(crate::TITLE_BAR_HEIGHT - px(8.));
-        assert_eq!(theme.sheet.margin_top, sheet - px(8.));
-        assert_eq!(theme.notification.margins.top, notifications - px(8.));
-
-        theme.set_title_bar_height(crate::TITLE_BAR_HEIGHT);
-        assert_eq!(theme.sheet.margin_top, sheet);
-        assert_eq!(theme.notification.margins.top, notifications);
     }
 }
 
@@ -884,8 +851,6 @@ impl From<&ThemeColor> for Theme {
             shadow: true,
             focus_ring: true,
             scrollbar_mode: ScrollbarMode::default(),
-            shape: PartShape::default(),
-            title_bar_height: crate::TITLE_BAR_HEIGHT,
             notification: NotificationSettings::default(),
             list: ListSettings::default(),
             colors: *colors,
@@ -1120,6 +1085,32 @@ mod update_tests {
         });
     }
 
+    /// A theme file that leaves `highlight` out gets the default editor colors
+    /// of its mode, not the ones of the theme before it.
+    #[gpui::test]
+    fn a_config_without_highlight_uses_the_defaults_of_its_mode(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            init(cx);
+            for (mode, default) in [
+                ("dark", HighlightTheme::default_dark()),
+                ("light", HighlightTheme::default_light()),
+            ] {
+                let config: ThemeConfig = serde_json::from_value(serde_json::json!({
+                    "name": "Plain",
+                    "mode": mode,
+                    "colors": { "primary": "#4F46E5" }
+                }))
+                .unwrap();
+                let config = Rc::new(config);
+                Theme::update(cx, |theme| theme.apply_config(&config));
+
+                let theme = Theme::global(cx);
+                assert_eq!(theme.highlight_theme.appearance, config.mode);
+                assert_eq!(theme.highlight_theme.style, default.style);
+            }
+        });
+    }
+
     #[gpui::test]
     fn update_returns_the_closure_result(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1193,10 +1184,11 @@ mod base_theme_projection_tests {
 
             Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx);
             let motion = gpui_base::Theme::global(cx).scrollbar.motion();
+            let tokens = MotionTokens::default();
             assert_eq!(motion.idle(), SCROLLBAR_IDLE);
-            assert_eq!(motion.enter(), SCROLLBAR_ENTER);
-            assert_eq!(motion.exit(), SCROLLBAR_EXIT);
-            assert_eq!(motion.expand(), SCROLLBAR_EXPAND);
+            assert_eq!(motion.enter(), tokens.duration_fast);
+            assert_eq!(motion.exit(), tokens.duration_normal);
+            assert_eq!(motion.expand(), tokens.duration_normal);
             assert_eq!(
                 motion.entrance(),
                 gpui_base::ScrollbarEntrance::Fade,
@@ -1210,6 +1202,27 @@ mod base_theme_projection_tests {
                 motion.thumb_hover_entrance(),
                 gpui_base::ScrollbarEntrance::SlideAndFade
             );
+        });
+    }
+
+    #[gpui::test]
+    fn the_scrollbar_follows_the_motion_tokens_an_application_sets(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            init(cx);
+
+            Theme::update(cx, |theme| {
+                theme.motion.duration_fast = Duration::ZERO;
+                theme.motion.duration_normal = Duration::from_millis(90);
+            });
+            let motion = gpui_base::Theme::global(cx).scrollbar.motion();
+            assert_eq!(motion.enter(), Duration::ZERO);
+            assert_eq!(motion.exit(), Duration::from_millis(90));
+            assert_eq!(motion.expand(), Duration::from_millis(90));
+
+            // A theme change rebuilds the Base theme; the timing stays.
+            Theme::change(ThemeMode::Dark, None, cx);
+            let motion = gpui_base::Theme::global(cx).scrollbar.motion();
+            assert_eq!(motion.exit(), Duration::from_millis(90));
         });
     }
 
@@ -1234,7 +1247,7 @@ mod base_theme_projection_tests {
         assert_eq!(base.scrollbar.mode(), theme.scrollbar_mode);
         assert_eq!(
             base.scrollbar.motion(),
-            scrollbar_motion(theme.scrollbar_mode)
+            scrollbar_motion(theme.scrollbar_mode, &theme.motion)
         );
         assert_eq!(base.resizable.handle, Some(theme.border));
         assert_eq!(base.resizable.active_handle, Some(theme.drag_border));
