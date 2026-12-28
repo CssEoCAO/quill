@@ -112,14 +112,17 @@ Schema diff (constructors, by name): **19 added, 1 removed, 8 changed**.
 change is the three staking fields above. A new test walks the vendored schema
 and requires every method that names the TON wallet, TON Connect, TON Center or
 an on-ramp, or takes one of their objects, to be blocked, so a later bump
-cannot let one in. A second test pins the class of each method 1.8.73 added:
+cannot let one in. One method is an exception, and was before this bump:
+`acceptOauthRequest` signs in to a website and has an optional
+`ton_connect_connect_data`; an agent can send it only after the user allows
+that one request. A second test pins the class of each method 1.8.73 added:
 `reportSimBindingDiagnostics` is blocked, account-wide Newsfeed changes ask the
 user, and `getNewsfeedHiddenChats` runs under the read grants, where the
 existing redaction drops chats the agent may not see.
 
 ## For Idan to decide
 
-None of these has a screen in Quill, and none was invented here.
+No screen was invented here for what Quill does not have yet.
 
 1. **SIM binding screen.** If Telegram restricts a session (`is_restricted`),
    TDLib asks the app to show a screen telling the person to verify the SIM on
@@ -130,9 +133,33 @@ None of these has a screen in Quill, and none was invented here.
    answer are ready.
 3. **Automatic translation of For You posts**, with its language and the
    languages to leave alone. The requests and answers are ready.
-4. **"Exclude archived channels"** and picking several folders at once. Quill
+4. **TON Connect data in an agent's `acceptOauthRequest`**: refuse it outright,
+   or keep asking the user.
+5. **"Exclude archived channels"** and picking several folders at once. Quill
    keeps and shows what other apps set but offers no control.
 
 ## How verified
 
-Filled in with the final commit of this branch.
+In a Linux cloud container:
+
+- Patched TDLib built from the pin (`tdjson`, unoptimized, GCC): it compiles
+  and links as `libtdjson.so.1.8.73`.
+- Offline `ctypes` probe against that library: `version` is `1.8.73` and
+  `commit_hash` is the pin; every request in the tables above that Quill sends
+  or can build, plus `getQuillSavedContacts` and `getQuillTakeoutMessageRanges`,
+  is accepted by the JSON parser. `newsfeedActionHideChat` is refused with
+  `Unknown class`, as are a made-up method and a badly typed folder list.
+- `git apply --check` of the regenerated patch on the pristine checkout.
+- `cargo fmt --check`; clippy with `-D warnings` for `--no-default-features` and
+  `--features demo-capture`, all targets.
+- Core tests: 9,803 passed, `vendored_schema_equals_official_commit` among
+  them. UI tests under Xvfb and lavapipe (`cargo nextest`): 5,680 passed.
+- The `ready-newsfeed` demo in the real app: a picked folder stays picked after
+  a visit to For You, and only For You offers "Hide posts from …".
+- `cargo clippy --features ui --all-targets` does not compile here or before
+  this change: test files use GPUI test types that only `demo-capture` enables,
+  and three items are unused without it. No error is in a file this change
+  touches, and CI does not run that combination.
+
+Not run here: the release TDLib builds for macOS, Windows and Linux packages,
+and a signed-in account.

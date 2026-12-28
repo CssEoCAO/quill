@@ -43,7 +43,8 @@ const NEWSFEED_MEDIA_DOWNLOAD_PRIORITY: i32 = 8;
 
 impl QuillApp {
     /// Opens the Newsfeed pane on the tab the account picked last, on any
-    /// device, and ensures initial data (feed, sponsored messages, interest categories) is fetched when usable.
+    /// device, and ensures initial data (feed, sponsored messages, interest
+    /// categories) is fetched when usable.
     pub(in crate::ui) fn open_newsfeed(&mut self, cx: &mut Context<Self>) {
         if !self.newsfeed_tab_visible() {
             return;

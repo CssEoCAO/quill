@@ -435,8 +435,9 @@ mod tests {
     }
 
     /// Every method of the pinned schema that names the TON wallet, TON
-    /// Connect or an on-ramp, or takes one of their objects, is blocked: a
-    /// new one cannot arrive with a schema bump unnoticed.
+    /// Connect or an on-ramp, or takes one of their objects, is blocked, but
+    /// for the website sign-in: a new one cannot arrive with a schema bump
+    /// unnoticed.
     #[test]
     fn every_ton_wallet_method_of_the_schema_is_blocked() {
         let schema = crate::agent::tools::td_schema::get();
@@ -455,7 +456,11 @@ mod tests {
             .collect();
         wallet.sort();
         assert!(wallet.len() > 20, "{wallet:?}");
-        for method in wallet {
+        // Signs in to a website; its TON Connect data is optional, and the
+        // user sees the whole request and allows it once per call.
+        let sign_in = "acceptOauthRequest";
+        assert_eq!(classify_from_schema(sign_in), Class::Ask(Risk::Account));
+        for method in wallet.into_iter().filter(|name| *name != sign_in) {
             assert!(
                 matches!(classify_from_schema(method), Class::Blocked(_)),
                 "{method}"
