@@ -18,6 +18,7 @@ use quill::story_music::{
 };
 use quill::task_hold::TaskHold;
 use quill::telegram::requests::StoryMusicInput;
+use quill::video_edit::format_clock;
 
 impl QuillApp {
     /// "Choose an audio file": the file dialog, then the file is read
@@ -83,7 +84,10 @@ impl QuillApp {
             return;
         }
         match read {
-            Ok(pick) => composer.music = StoryMusicSlot::Picked(pick),
+            Ok(pick) => {
+                composer.music = StoryMusicSlot::Picked(pick);
+                self.story_music_landed(cx);
+            }
             Err(error) => {
                 composer.music = StoryMusicSlot::Empty;
                 composer.set_error(error);
@@ -221,9 +225,22 @@ impl QuillApp {
         }
         let busy = composer.stage.busy();
         let (name, about) = match &composer.music {
-            StoryMusicSlot::Empty => (None, tr(keys::Q_STORY_MUSIC_ABOUT)),
-            StoryMusicSlot::Reading { .. } => (None, tr(keys::Q_STORY_MUSIC_READING)),
-            StoryMusicSlot::Picked(pick) => (Some(pick.name()), tr(keys::Q_STORY_MUSIC_ABOUT)),
+            StoryMusicSlot::Empty => (None, tr(keys::Q_STORY_MUSIC_ABOUT).to_string()),
+            StoryMusicSlot::Reading { .. } => (None, tr(keys::Q_STORY_MUSIC_READING).to_string()),
+            // Trimmed in the editor: the part the story plays.
+            StoryMusicSlot::Picked(pick) if pick.is_trimmed() => {
+                let kept = pick.kept();
+                let range = format!(
+                    "{} – {} \u{b7} {:.0}%",
+                    format_clock(kept.from_ms),
+                    format_clock(kept.till_ms),
+                    kept.volume * 100.0
+                );
+                (Some(pick.name()), range)
+            }
+            StoryMusicSlot::Picked(pick) => {
+                (Some(pick.name()), tr(keys::Q_STORY_MUSIC_ABOUT).to_string())
+            }
         };
         let has_music = !matches!(composer.music, StoryMusicSlot::Empty);
         Some(

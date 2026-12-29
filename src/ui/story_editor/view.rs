@@ -189,6 +189,7 @@ impl QuillApp {
         let (video_picture, video_lock) = self.story_video_layer(area, cx);
         let round_preview = self.story_round_preview(area, cx);
         let music_disc = self.story_editor_music_disc(area, cx);
+        let post_look = self.story_editor_post_look(area, cx);
         // Stickers come with the area buttons over them; a reaction's
         // emoji choice without.
         let media_panel = self.story_editor_panel_active().then(|| {
@@ -207,6 +208,7 @@ impl QuillApp {
             Panel::Shapes if paint => Some(self.story_editor_shapes_menu(cx)),
             Panel::Period if !paint => Some(self.story_editor_period_menu(cx)),
             Panel::Link(_) => Some(self.story_editor_link_box(cx)),
+            Panel::Music if paint => self.story_editor_music_card(window, cx),
             _ => None,
         };
         let layer = div()
@@ -241,6 +243,7 @@ impl QuillApp {
                     .children(video_lock)
                     .children(round_preview)
                     .children(music_disc)
+                    .children(post_look)
                     .when_some(enhance, |this, opacity| {
                         this.child(
                             div()
@@ -402,8 +405,14 @@ impl QuillApp {
             .into_any_element()
     }
 
-    /// "Discard changes?" (tdesktop `ShowDiscardStoryPrompt`).
+    /// "Discard changes?" (tdesktop `ShowDiscardStoryPrompt`): Save Draft
+    /// (Keep Draft for a draft), Cancel, and Discard (Delete Draft).
     fn story_editor_discard_prompt(&self, cx: &mut Context<Self>) -> AnyElement {
+        let composer = self.stories.composer.id;
+        let (save, discard) = match self.stories.posting.opened_draft(composer) {
+            Some(_) => (tr(keys::STORY_KEEP_DRAFT), tr(keys::STORY_DELETE_DRAFT)),
+            None => (tr(keys::STORY_SAVE_DRAFT), tr(keys::STORY_DISCARD_BUTTON)),
+        };
         div()
             .absolute()
             .inset_0()
@@ -416,14 +425,27 @@ impl QuillApp {
                 menu_card()
                     .p_4()
                     .gap_3()
-                    .w(px(320.))
+                    .debug_selector(|| "story-editor-discard-card".into())
+                    .w(px(364.))
+                    .max_w(relative(0.94))
                     .child(div().font_semibold().child(tr(keys::STORY_DISCARD_TITLE)))
                     .child(div().text_sm().child(tr(keys::STORY_DISCARD_TEXT)))
                     .child(
                         div()
                             .flex()
+                            // Three labels do not fit one line in every
+                            // language.
+                            .flex_wrap()
                             .justify_end()
                             .gap_2()
+                            .child(
+                                Button::new("story-editor-save-draft")
+                                    .label(save)
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_story_draft_and_close(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("story-editor-discard-cancel")
                                     .label(tr(keys::CANCEL))
@@ -437,11 +459,11 @@ impl QuillApp {
                             )
                             .child(
                                 Button::new("story-editor-discard")
-                                    .label(tr(keys::STORY_DISCARD_BUTTON))
+                                    .label(discard)
                                     .danger()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.close_story_editor(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.discard_story_composer(cx);
+                                    })),
                             ),
                     ),
             )
