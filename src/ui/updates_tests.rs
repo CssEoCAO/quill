@@ -337,3 +337,47 @@ fn the_settings_switch_is_kept_and_the_check_button_stays(cx: &mut TestAppContex
         });
     }
 }
+
+/// The switch and the Check button both sit inside the window, apart from
+/// each other, in every layout, material, density and width.
+#[gpui_kit::test]
+fn the_switch_and_the_button_fit_every_look(cx: &mut TestAppContext) {
+    use quill::{density::Density, glass::Material, layout_style::LayoutStyle};
+    let _forced = quill::update_install::force_answers();
+    let _prefs = crate::ui::appearance::own_appearance_prefs("quill-auto-update-looks");
+    let (app, mut vcx) = updatable_app(cx);
+    app.update(&mut vcx, |app, cx| {
+        app.open_settings_on(quill::settings_catalog::Page::System, cx);
+    });
+    for layout in [LayoutStyle::Classic, LayoutStyle::Floating] {
+        for material in [Material::Solid, Material::Glass] {
+            for density in [Density::Standard, Density::Compact] {
+                for width in [420., 1100.] {
+                    app.update(&mut vcx, |app, cx| {
+                        app.set_appearance(cx, |a| {
+                            a.layout = layout;
+                            a.material = material;
+                            a.density = density;
+                        });
+                    });
+                    vcx.simulate_resize(size(px(width), px(1100.)));
+                    vcx.run_until_parked();
+                    vcx.update(|window, cx| {
+                        window.render_frame(cx);
+                        let toggle = window.find("quill-auto-update").bounds();
+                        let button = window.find("quill-update-button").bounds();
+                        let look = (layout, material, density, width);
+                        for spot in [toggle, button] {
+                            assert!(
+                                spot.left() >= px(0.) && spot.right() <= px(width),
+                                "{look:?}"
+                            );
+                            assert!(spot.size.width > px(0.), "{look:?}");
+                        }
+                        assert!(toggle.bottom() <= button.top(), "{look:?}");
+                    });
+                }
+            }
+        }
+    }
+}
