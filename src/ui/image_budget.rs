@@ -64,11 +64,13 @@ pub(in crate::ui) use profile_picture::{PictureEdge, profile_picture};
 #[cfg(feature = "demo-capture")]
 mod gif_still_tests;
 mod retired;
+mod stand_in;
 #[cfg(test)]
 pub(in crate::ui) use retired::take_unshowable;
 pub(in crate::ui) use retired::{
     begin_main_frame, drop_images_off_ui_thread, retire_all, start_sweeper,
 };
+pub(in crate::ui) use stand_in::with_stand_in;
 
 /// What the cache keeps beyond the screen: while the user scrolls (the
 /// next rows are probably the ones just seen), and once idle.
