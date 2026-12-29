@@ -202,14 +202,17 @@ fn a_changed_story_is_kept_as_a_draft_and_opens_again(cx: &mut TestAppContext) {
 
 /// The prompt's buttons are what the person presses: Cancel keeps the
 /// edit, Save Draft closes it into the drafts, also in a narrow window.
+/// The photo was dropped on a channel's Add Story: the draft is the
+/// channel's.
 #[gpui_kit::test]
 fn the_prompt_fits_a_narrow_window_and_saves(cx: &mut TestAppContext) {
     let folder = Folder::new("prompt");
     let (app, mut vcx) = new_app(cx, 380.);
     app.update_in(&mut vcx, |app, window, cx| {
         app.stories.posting.set_demo_drafts(folder.drafts());
-        let me = me(app);
-        app.start_new_story(me, Some(vec![folder.photo()]), window, cx);
+        me(app);
+        let channel = ChatId(-100);
+        app.start_new_story(channel, Some(vec![folder.photo()]), window, cx);
     });
     vcx.run_until_parked();
     app.update_in(&mut vcx, |app, _, cx| {
@@ -221,6 +224,55 @@ fn the_prompt_fits_a_narrow_window_and_saves(cx: &mut TestAppContext) {
         .debug_bounds("story-editor-discard-card")
         .expect("the prompt");
     assert!(card.origin.x >= px(0.) && card.right() <= px(380.));
+    app.update(&mut vcx, |app, cx| app.save_story_draft_and_close(cx));
+    vcx.run_until_parked();
+    app.update(&mut vcx, |app, _| {
+        assert!(app.has_story_drafts(Some(-100)));
+        assert!(!app.has_story_drafts(None), "not offered for the own story");
+    });
+}
+
+/// The people a story was posted to are the next one's, in the visual
+/// editor's send box as in the form; another account's are not touched.
+#[gpui_kit::test]
+fn a_new_story_starts_with_the_privacy_chosen_last_time(cx: &mut TestAppContext) {
+    use quill::connect::LiveConnect;
+    use quill::connect::prepare_connect;
+    use quill::story_composer::StoryPrivacy;
+    let folder = Folder::new("privacy");
+    let (app, mut vcx) = new_app(cx, 1100.);
+    let credentials = quill::credentials::TelegramCredentials {
+        api_id: 99,
+        api_hash: "unit-test-hash-not-for-network".into(),
+    };
+    let prepared = prepare_connect(
+        &folder.0.join("account"),
+        quill::ids::AccountKey::primary(),
+        &quill::platform::MemorySecretStore::new(),
+        &credentials,
+    )
+    .expect("prepare");
+    let sink = Arc::new(quill::diagnostics::MemorySink::new());
+    let (live, _answers) = LiveConnect::stub(credentials, prepared, sink).expect("stub");
+    let me = ChatId(777);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.demo_session = None;
+        app.live = Some(live);
+        app.session_mut().expect("a session").my_user_id = Some(me.0);
+        app.start_new_story(me, Some(vec![folder.photo()]), window, cx);
+    });
+    vcx.run_until_parked();
+    app.update_in(&mut vcx, |app, window, cx| {
+        assert!(app.stories.editor.is_some());
+        app.stories.composer.privacy = StoryPrivacy::SelectedUsers;
+        app.stories.composer.selected_user_ids = vec![7, 9];
+        app.story_post_sent(quill::ids::RequestId(1), cx);
+        app.start_new_story(me, Some(vec![folder.photo()]), window, cx);
+        assert_eq!(app.stories.composer.privacy, StoryPrivacy::SelectedUsers);
+        assert_eq!(app.stories.composer.selected_user_ids, vec![7, 9]);
+        let root = app.story_account_root().expect("the account's folder");
+        quill::story_privacy::forget(&root);
+    });
 }
 
 fn repost(composer: u64) -> StoryEditor {
@@ -291,6 +343,10 @@ fn a_reposted_post_turns_to_night_and_a_draft_keeps_it(cx: &mut TestAppContext) 
         vcx.run_until_parked();
         app.update_in(&mut vcx, |app, window, cx| {
             let id = saved(app).expect("saved");
+            let channel = app
+                .story_drafts()
+                .and_then(|drafts| drafts.find(id)?.reposted_channel());
+            assert_eq!(channel.as_deref(), Some("Quill News"), "the list names it");
             app.open_story_draft(id, window, cx);
         });
         vcx.run_until_parked();

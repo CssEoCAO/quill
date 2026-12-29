@@ -4,7 +4,7 @@
 //! tool types into.
 #![deny(clippy::indexing_slicing)]
 
-use super::bars::{BAR_HEIGHT, menu_card};
+use super::bars::{BAR_HEIGHT, menu_card, on_layer};
 use super::canvas::{canvas_element, under_element};
 use super::{EnhanceLabel, Mode, Panel, Stage};
 use crate::ui::app::QuillApp;
@@ -449,7 +449,7 @@ impl QuillApp {
                             .child(
                                 Button::new("story-editor-discard-cancel")
                                     .label(tr(keys::CANCEL))
-                                    .ghost()
+                                    .custom(on_layer(cx))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(editor) = this.stories.editor.as_deref_mut() {
                                             editor.panel = Panel::None;
@@ -460,7 +460,9 @@ impl QuillApp {
                             .child(
                                 Button::new("story-editor-discard")
                                     .label(discard)
-                                    .danger()
+                                    // The theme's danger look is for its own
+                                    // background; this card is dark in both.
+                                    .custom(on_layer(cx).foreground(gpui_kit::rgb(0xff6b6b).into()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.discard_story_composer(cx);
                                     })),

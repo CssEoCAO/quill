@@ -42,6 +42,15 @@ pub enum DraftMedia {
     Video,
 }
 
+impl StoryDraft {
+    /// The channel whose post the draft reposts: its media is the clear
+    /// canvas under the post, with nothing to show in a list.
+    pub fn reposted_channel(&self) -> Option<String> {
+        let assets = crate::story_scene::draft_assets::DraftAssets::read(self.scene.as_ref()?, &[]);
+        assets.posts.into_iter().next().map(|post| post.channel)
+    }
+}
+
 impl DraftMedia {
     pub fn of(kind: StoryMediaKind) -> Option<Self> {
         match kind {

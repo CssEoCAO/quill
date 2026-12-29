@@ -281,7 +281,7 @@ impl QuillApp {
                         )
                         .child(
                             Button::new("story-editor-music-remove")
-                                .icon(IconName::Delete)
+                                .icon(IconName::Trash)
                                 .small()
                                 .custom(super::bars::on_layer(cx))
                                 .tooltip(remove)
@@ -313,7 +313,14 @@ impl QuillApp {
                             .size(px(16.))
                             .flex_none(),
                         )
-                        .child(Slider::new(&slider).horizontal().flex_1())
+                        .child(
+                            // White in both themes, as the layer is dark in both.
+                            Slider::new(&slider)
+                                .horizontal()
+                                .flex_1()
+                                .bg(gpui_kit::white())
+                                .text_color(gpui_kit::black()),
+                        )
                         .child(
                             div()
                                 .w(px(38.))

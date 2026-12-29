@@ -35,7 +35,12 @@ impl QuillApp {
             if let Ok(Ok(Some(paths))) = picker.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |this, cx| this.read_story_music(asked, path, cx));
+                let _ = this.update(cx, |this, cx| {
+                    // The composer is the main window's.
+                    this.in_window_scope(None, cx, |this, cx| {
+                        this.read_story_music(asked, path, cx);
+                    });
+                });
             }
         })
         .detach();
@@ -59,7 +64,9 @@ impl QuillApp {
         let task = self.spawn_screen(cx, async move |this, cx| {
             let read = probe.await;
             let _ = this.update(cx, |this, cx| {
-                this.story_music_read(asked, &reading, read, cx)
+                this.in_window_scope(None, cx, |this, cx| {
+                    this.story_music_read(asked, &reading, read, cx);
+                });
             });
         });
         self.stories.composer.music = StoryMusicSlot::Reading {
