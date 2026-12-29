@@ -1,18 +1,27 @@
-//! A smaller picture shown in a larger one's place while that decodes.
+//! A picture's smaller file shown in the larger one's place while that
+//! decodes.
 #![deny(clippy::indexing_slicing)]
 
-use gpui_kit::{App, ImageSource, Window};
-use std::sync::Arc;
+use super::*;
 
-/// `sharp`, or `small` until it is decoded. The two are different files
-/// (a photo's sizes), so the cache can't stand one in for the other by
-/// itself as it does for two decodes of one file.
-pub(in crate::ui) fn with_stand_in(sharp: ImageSource, small: ImageSource) -> ImageSource {
-    let (ImageSource::Custom(sharp), ImageSource::Custom(small)) = (&sharp, &small) else {
-        return sharp;
-    };
-    let (sharp, small) = (sharp.clone(), small.clone());
+/// [`sized_media`] of `path`, or of `small` until that is decoded. The two
+/// are different files (a photo's sizes), so the cache can't stand one in
+/// for the other by itself as it does for two decodes of one file.
+pub(in crate::ui) fn sized_media_over(
+    path: &Path,
+    small: &Path,
+    frame: (Pixels, Pixels),
+    dims: Option<(i32, i32)>,
+    fit: Fit,
+) -> ImageSource {
+    let logical = shorter_side_in_frame((frame.0 / px(1.), frame.1 / px(1.)), dims, fit);
+    let [path, small] = [path, small].map(|path| SizedSource::Path(Arc::from(path)));
     ImageSource::Custom(Arc::new(move |window: &mut Window, cx: &mut App| {
-        sharp(window, cx).or_else(|| small(window, cx).filter(Result::is_ok))
+        let edge = bucket_edge(display_edge(px(logical), window.scale_factor()));
+        let mut load = |source: &SizedSource| {
+            let source = source.clone();
+            load_scoped(&SizedKey { source, edge }, Sharpness::Close, window, cx)
+        };
+        load(&path).or_else(|| load(&small).filter(Result::is_ok))
     }))
 }

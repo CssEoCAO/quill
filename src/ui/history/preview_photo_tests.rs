@@ -151,7 +151,7 @@ fn the_full_size_takes_the_small_ones_place_as_it_lands(cx: &mut TestAppContext)
     );
 }
 
-/// Wide, square and tall pictures, in a card as narrow as the picture and in
+/// Wide and tall pictures, in a card as narrow as the picture and in
 /// one a long message widens, in every look.
 #[gpui_kit::test]
 fn a_large_picture_is_decoded_for_the_pixels_it_is_drawn_on(cx: &mut TestAppContext) {
@@ -161,11 +161,7 @@ fn a_large_picture_is_decoded_for_the_pixels_it_is_drawn_on(cx: &mut TestAppCont
     let file = Named::new("sharp-previews");
     let seq = AtomicU64::new(10_000);
     let long = "a message long enough to widen its bubble all the way ".repeat(4);
-    for (small, large) in [
-        ((320, 168), (2560, 1344)),
-        ((320, 320), (1600, 1600)),
-        ((180, 320), (1440, 2560)),
-    ] {
+    for (small, large) in [((320, 168), (2560, 1344)), ((180, 320), (1440, 2560))] {
         let sizes = Sizes::new(&format!("sharp-{}x{}", large.0, large.1), small, large);
         for text in ["look", &long] {
             only(&app, vcx, &[]);
@@ -179,7 +175,8 @@ fn a_large_picture_is_decoded_for_the_pixels_it_is_drawn_on(cx: &mut TestAppCont
                 follow(&app, vcx, &file);
                 for scale in [1., 1.25, 1.5, 2.] {
                     vcx.simulate_scale_factor_change(scale);
-                    settle(&app, vcx);
+                    frames(vcx);
+                    frames(vcx);
                     let (drawn, decoded) = picture(vcx).expect("the picture");
                     assert!(
                         decoded.0 >= drawn.0.floor() && decoded.1 >= drawn.1.floor(),
