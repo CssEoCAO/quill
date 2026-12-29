@@ -127,7 +127,7 @@ loudness. A track shorter than a silent video no longer cuts the video
 short: silence follows it. The card does not play the track yet.
 
 A repost draws its bubble by day and by night once, off the UI thread
-(`PostCards`), and the button beside the canvas picks one, in both modes.
+(`PostCards`), and the Night Mode button beside the canvas picks one, in both modes.
 It starts as the app's theme. The choice is `MessageItem::dark`, so it is
 in the draft, the fingerprint and the posted picture; like a colour, it has
 no undo entry.

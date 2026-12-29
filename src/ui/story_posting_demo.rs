@@ -209,9 +209,7 @@ impl QuillApp {
                     self.ask_stop_story_upload(id, cx);
                 }
             }
-            "empty" => {}
-            // The strip rests collapsed; its rings are what this shows.
-            _ => self.expand_story_strip_keyboard(window, cx),
+            _ => {}
         }
         cx.notify();
     }

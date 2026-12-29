@@ -12,7 +12,7 @@ use crate::ui::image_decode::{DecodeSize, decode_file};
 use crate::ui::status_note::StatusNote;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
-use gpui_kit::component::{ActiveTheme, Icon, StyledExt};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, StyledExt};
 use gpui_kit::*;
 use image::RgbaImage;
 use quill::ids::{ChatId, MessageId};
@@ -228,12 +228,7 @@ impl QuillApp {
     ) -> Option<AnyElement> {
         let dark = self.stories.editor.as_deref()?.post_dark()?;
         let canvas = super::canvas::CanvasView::fit(Bounds::new(Point::default(), area)).bounds;
-        // The button offers the look the bubble does not have.
-        let (icon, label) = if dark {
-            (IconName::Sun, tr(keys::Q_STORY_EDITOR_DAY_MODE))
-        } else {
-            (IconName::Moon, tr(keys::MENU_NIGHT_MODE))
-        };
+        let label = tr(keys::MENU_NIGHT_MODE);
         Some(
             div()
                 .debug_selector(|| "story-editor-post-look".into())
@@ -249,8 +244,9 @@ impl QuillApp {
                 .justify_center()
                 .child(
                     Button::new("story-editor-post-look")
-                        .icon(icon)
+                        .icon(IconName::Moon)
                         .custom(super::bars::on_layer(cx))
+                        .selected(dark)
                         .tooltip(label)
                         .accessibility_label(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
