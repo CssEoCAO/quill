@@ -62,7 +62,8 @@ pub enum FallBack {
 }
 
 /// Where the watch is: looking, reopened (only an output that stops again
-/// matters now), waiting to retry a reopen that failed, or out of attempts.
+/// matters now), waiting to retry a reopen that failed, or out of attempts
+/// until an output opens some other way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchStage {
     Watching {
@@ -105,7 +106,13 @@ impl PlaybackWatch {
         health: PlaybackHealth,
     ) -> Option<FallBack> {
         let live_since = match &mut self.stage {
-            WatchStage::GaveUp => return None,
+            WatchStage::GaveUp => {
+                // Picking another speaker opened one after all.
+                if health.output == OutputState::Open {
+                    self.reopen(0, FallBack::OutputFailed, now);
+                }
+                return None;
+            }
             WatchStage::Reopened { at, .. } => {
                 if health.output == OutputState::Open {
                     return None;
@@ -376,6 +383,14 @@ mod tests {
         assert_eq!(
             reopens,
             vec![Duration::ZERO, REOPEN_RETRY, REOPEN_RETRY * 2]
+        );
+
+        // Another speaker, picked by hand, plays: it is looked after again.
+        let picked = start + Duration::from_secs(120);
+        assert_eq!(watch.observe(picked, Live, SILENT), None);
+        assert_eq!(
+            watch.observe(picked + REOPEN_RETRY, Live, FAILED),
+            Some(FallBack::OutputFailed)
         );
     }
 }
