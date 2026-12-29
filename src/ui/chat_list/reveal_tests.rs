@@ -8,8 +8,10 @@ use crate::ui::appearance::own_appearance_prefs;
 use crate::ui::chat_list_state::SidebarTab;
 use crate::ui::chat_row::ChatListItem;
 use crate::ui::keybindings::bind_keys;
+use crate::ui::links_state::PendingOpen;
 use crate::ui::screenshot_demo::ScreenshotDemo;
 use crate::ui::shell::QuillShell;
+use crate::ui::topic_jump_tests::Forum;
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -21,7 +23,9 @@ use quill::folder_icons::FolderTabsView;
 use quill::glass::Material;
 use quill::ids::{ChatId, MessageId};
 use quill::layout_style::LayoutStyle;
+use quill::state::DeepLinkAction;
 use quill::telegram::client::copy_and_parse;
+use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -397,6 +401,57 @@ fn a_chat_opened_by_an_answer_is_scrolled_to(cx: &mut TestAppContext) {
     });
     frames(vcx);
     assert_opened(&app, vcx, MIDDLE);
+}
+
+/// A story's link to a message opens its chat past `select_chat_request`.
+#[gpui_kit::test]
+fn a_chat_opened_from_a_story_is_scrolled_to(cx: &mut TestAppContext) {
+    let (app, mut vcx) = open(cx, 1100.);
+    let vcx = &mut vcx;
+    assert!(!row_shown(&app, vcx, MIDDLE));
+    app.update(vcx, |app, cx| {
+        app.story_area_open_message(MIDDLE, MessageId(1), cx);
+    });
+    frames(vcx);
+    assert_opened(&app, vcx, MIDDLE);
+}
+
+/// A link opens its chat in the signed-in app only: over a stub of TDLib.
+#[gpui_kit::test]
+fn a_chat_opened_by_a_link_is_scrolled_to(cx: &mut TestAppContext) {
+    let mut live = Forum::new(cx);
+    for n in 0..STRESS as i64 {
+        let id = 10_000 + n;
+        live.take(
+            json!({"@type": "updateNewChat", "chat": {"@type": "chat", "id": id,
+            "title": format!("Chat {n}"), "unread_count": 0,
+            "type": {"@type": "chatTypePrivate", "user_id": id},
+            "positions": [{"@type": "chatPosition", "list": {"@type": "chatListMain"},
+                "order": (100 + n).to_string(), "is_pinned": false}]}}),
+        );
+    }
+    live.serve();
+    let far = ChatId(10_005);
+    let app = live.app.clone();
+    frames(&mut live.vcx);
+    assert!(listed(&app, &mut live.vcx).contains(&far));
+    assert!(!row_shown(&app, &mut live.vcx, far));
+    live.update(|app, window, cx| {
+        let open = PendingOpen {
+            chat_id: far,
+            action: DeepLinkAction::OpenUsername {
+                domain: "someone".into(),
+                start_param: None,
+                post: None,
+                story_id: None,
+            },
+            from_agent: false,
+            flow: None,
+        };
+        app.open_deep_link_chat(open, window, cx);
+    });
+    frames(&mut live.vcx);
+    assert_opened(&app, &mut live.vcx, far);
 }
 
 /// One column: the list is off screen under the chat, and shows the chat's
