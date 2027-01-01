@@ -42,6 +42,7 @@ fn input<'a>(
         view: NotifyView::default(),
         sender_name: None,
         pinned_allowed: true,
+        mentions_allowed: true,
         contact_joined_allowed: true,
     }
 }
@@ -88,6 +89,32 @@ fn muted_chat_does_not_notify() {
     let message = test_message(7, 42, false, "hello");
     let mut ctx = input(&message, false, None);
     ctx.chat_muted = true;
+    assert!(decide_notify(&ctx).is_none());
+}
+
+#[test]
+fn muted_chat_notifies_on_unread_mention_only_when_allowed() {
+    let mut message = test_message(7, 42, false, "@ada ping");
+    message.extras.contains_unread_mention = true;
+    let mut ctx = input(&message, false, None);
+    ctx.chat_muted = true;
+    ctx.mentions_allowed = true;
+    let notification = decide_notify(&ctx).expect("mention bypasses mute");
+    assert_eq!(notification.chat_id, ChatId(7));
+    assert_eq!(notification.body, "@ada ping");
+
+    // Disabled mention notifications treat mentions like ordinary messages.
+    ctx.mentions_allowed = false;
+    assert!(decide_notify(&ctx).is_none());
+
+    // In an unmuted chat, disabling mention notifications still notifies.
+    ctx.chat_muted = false;
+    assert!(decide_notify(&ctx).is_some());
+
+    // Already-read mentions never notify, even when allowed.
+    ctx.chat_muted = true;
+    ctx.mentions_allowed = true;
+    ctx.last_read_inbox_message_id = Some(MessageId(42));
     assert!(decide_notify(&ctx).is_none());
 }
 

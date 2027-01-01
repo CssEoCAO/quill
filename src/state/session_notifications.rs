@@ -139,17 +139,115 @@ impl Session {
     }
 
     /// Effective "notify about pinned messages" for a chat: its own
-    /// `disable_pinned_message_notifications`, or the scope default's when
-    /// it keeps `use_default_disable_pinned_message_notifications`.
+    /// `disable_pinned_message_notifications`, else its community's override,
+    /// else the scope default's when it keeps
+    /// `use_default_disable_pinned_message_notifications`.
     pub fn effective_pinned_allowed(&self, chat: &ChatSummary) -> bool {
         let settings = &chat.notification_settings;
         if !settings.use_default_disable_pinned_message_notifications {
             return !settings.disable_pinned_message_notifications;
         }
+        if let Some(community) = self.chat_community_notification_settings(chat.id.0)
+            && !community.use_default_disable_pinned_message_notifications
+        {
+            return !community.disable_pinned_message_notifications;
+        }
         let scope = scope_for_chat_kind(&chat.kind);
         !self
             .scope_settings_for(scope)
             .disable_pinned_message_notifications
+    }
+
+    /// Effective "notify about pinned messages" for one forum topic: the
+    /// topic's own exception when
+    /// `use_default_disable_pinned_message_notifications` is cleared,
+    /// otherwise the parent chat's effective setting.
+    pub fn effective_forum_topic_pinned_allowed(
+        &self,
+        chat_id: ChatId,
+        topic: &ForumTopic,
+    ) -> bool {
+        if !topic
+            .notification_settings
+            .use_default_disable_pinned_message_notifications
+        {
+            return !topic
+                .notification_settings
+                .disable_pinned_message_notifications;
+        }
+        self.chats
+            .get(&chat_id.0)
+            .is_none_or(|chat| self.effective_pinned_allowed(chat))
+    }
+
+    /// Effective "notify about mentions" for a chat: its own
+    /// `disable_mention_notifications`, else its community's override, else
+    /// the scope default's when it keeps
+    /// `use_default_disable_mention_notifications`.
+    pub fn effective_mentions_allowed(&self, chat: &ChatSummary) -> bool {
+        let settings = &chat.notification_settings;
+        if !settings.use_default_disable_mention_notifications {
+            return !settings.disable_mention_notifications;
+        }
+        if let Some(community) = self.chat_community_notification_settings(chat.id.0)
+            && !community.use_default_disable_mention_notifications
+        {
+            return !community.disable_mention_notifications;
+        }
+        let scope = scope_for_chat_kind(&chat.kind);
+        !self.scope_settings_for(scope).disable_mention_notifications
+    }
+
+    /// Effective "notify about mentions" for one forum topic: the topic's own
+    /// exception when `use_default_disable_mention_notifications` is cleared,
+    /// otherwise the parent chat's effective setting.
+    pub fn effective_forum_topic_mentions_allowed(
+        &self,
+        chat_id: ChatId,
+        topic: &ForumTopic,
+    ) -> bool {
+        if !topic
+            .notification_settings
+            .use_default_disable_mention_notifications
+        {
+            return !topic.notification_settings.disable_mention_notifications;
+        }
+        self.chats
+            .get(&chat_id.0)
+            .is_none_or(|chat| self.effective_mentions_allowed(chat))
+    }
+
+    /// Loaded forum topic carrying `message`, if any.
+    fn forum_topic_for_message(
+        &self,
+        chat_id: ChatId,
+        message: &ParsedMessage,
+    ) -> Option<&ForumTopic> {
+        let topic_id = message.topic_id()?;
+        self.threads.forum_topics.topic(chat_id.0, topic_id)
+    }
+
+    /// Sound override for a chat (and optional forum topic): topic exception,
+    /// else chat exception, else community exception, else scope default.
+    fn resolved_sound_override(
+        &self,
+        chat: &ChatSummary,
+        topic: Option<&ForumTopic>,
+    ) -> (bool, i64) {
+        if let Some(topic) = topic
+            && !topic.notification_settings.use_default_sound
+        {
+            return (false, topic.notification_settings.sound_id);
+        }
+        if !chat.notification_settings.use_default_sound {
+            return (false, chat.notification_settings.sound_id);
+        }
+        if let Some(community) = self.chat_community_notification_settings(chat.id.0)
+            && !community.use_default_sound
+        {
+            return (false, community.sound_id);
+        }
+        (true, chat.notification_settings.sound_id)
     }
 
     /// Phase 8.1: pure notify / don't-notify decision for an `updateNewMessage`,
@@ -160,7 +258,24 @@ impl Session {
     /// title, no verified mute/read state) rather than guessing.
     pub(crate) fn notification_decision(&self, message: &ParsedMessage) -> Option<OsNotification> {
         let chat = self.chats.get(&message.chat_id.0)?;
-        let chat_muted = self.effective_muted(chat);
+        let topic = self.forum_topic_for_message(chat.id, message);
+        let chat_muted = match topic {
+            Some(topic) => self.effective_forum_topic_muted(chat.id, topic),
+            None => self.effective_muted(chat),
+        };
+        let pinned_allowed = match topic {
+            Some(topic) => self.effective_forum_topic_pinned_allowed(chat.id, topic),
+            None => self.effective_pinned_allowed(chat),
+        };
+        let mentions_allowed = match topic {
+            Some(topic) => self.effective_forum_topic_mentions_allowed(chat.id, topic),
+            None => self.effective_mentions_allowed(chat),
+        };
+        let last_read_inbox_message_id = topic
+            .filter(|topic| topic.last_read_inbox_message_id > 0)
+            .map_or(chat.last_read_inbox_message_id, |topic| {
+                MessageId(topic.last_read_inbox_message_id)
+            });
         // tdesktop `notificationHeader`: the sender in groups, never in a
         // private chat or for a post signed by the chat itself.
         let sender_name = match (&chat.kind, message.sender) {
@@ -172,7 +287,7 @@ impl Session {
             message,
             chat_title: Some(&chat.title),
             chat_muted,
-            last_read_inbox_message_id: Some(chat.last_read_inbox_message_id),
+            last_read_inbox_message_id: Some(last_read_inbox_message_id),
             // view-in-place: the main window's chat while it is active; a
             // chat window's is `shown_in_active_window`.
             open_chat: self.open_chat_id(),
@@ -180,7 +295,8 @@ impl Session {
             shown_in_active_window: self.active_window_chats.contains(&message.chat_id),
             view: self.settings.notify_view,
             sender_name: sender_name.as_deref(),
-            pinned_allowed: self.effective_pinned_allowed(chat),
+            pinned_allowed,
+            mentions_allowed,
             contact_joined_allowed: !self.settings.disable_contact_registered_notifications,
         })
     }
@@ -192,13 +308,42 @@ impl Session {
         &self,
         chat: &ChatSummary,
     ) -> Option<notify::NotificationSoundKind> {
+        self.resolve_notification_sound_decision(chat, None, self.effective_muted(chat))
+    }
+
+    /// Message-aware notification sound decision: honors forum topic mute and
+    /// sound exceptions as well as unread mentions bypassing mute when allowed.
+    pub(crate) fn notification_sound_for_message(
+        &self,
+        chat: &ChatSummary,
+        message: &ParsedMessage,
+    ) -> Option<notify::NotificationSoundKind> {
+        let topic = self.forum_topic_for_message(chat.id, message);
+        let muted = match topic {
+            Some(topic) => self.effective_forum_topic_muted(chat.id, topic),
+            None => self.effective_muted(chat),
+        };
+        let mentions_allowed = match topic {
+            Some(topic) => self.effective_forum_topic_mentions_allowed(chat.id, topic),
+            None => self.effective_mentions_allowed(chat),
+        };
+        let effective_muted = muted && !(message.contains_unread_mention() && mentions_allowed);
+        self.resolve_notification_sound_decision(chat, topic, effective_muted)
+    }
+
+    fn resolve_notification_sound_decision(
+        &self,
+        chat: &ChatSummary,
+        topic: Option<&ForumTopic>,
+        chat_muted: bool,
+    ) -> Option<notify::NotificationSoundKind> {
         // Parity slice: in-app sounds toggle (tdesktop "Play sounds").
         // Client-side preference — when off, no sound is decided for
         // any notification.
         if !self.settings.inapp_sounds_enabled {
             return None;
         }
-        let settings = &chat.notification_settings;
+        let (use_default_sound, chat_sound_id) = self.resolved_sound_override(chat, topic);
         let scope = scope_for_chat_kind(&chat.kind);
         let scope_sound_id = self
             .settings
@@ -207,9 +352,9 @@ impl Session {
             .map(|s| s.sound_id);
         notify::decide_notification_sound(&notify::SoundInput {
             app_active: self.app_active,
-            chat_muted: self.effective_muted(chat),
-            use_default_sound: settings.use_default_sound,
-            chat_sound_id: settings.sound_id,
+            chat_muted,
+            use_default_sound,
+            chat_sound_id,
             scope_sound_id,
         })
     }

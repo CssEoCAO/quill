@@ -537,7 +537,7 @@ impl Session {
         let sound = notification.as_ref().and_then(|_| {
             self.chats
                 .get(&message.chat_id.0)
-                .and_then(|chat| self.notification_sound_for(chat))
+                .and_then(|chat| self.notification_sound_for_message(chat, &message))
         });
         let photo = notification
             .as_ref()

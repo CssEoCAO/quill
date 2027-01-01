@@ -76,6 +76,9 @@ pub struct MessageExtras {
     pub summary_language: Option<String>,
     /// `message.unread_reactions`: what was added to it and not seen yet.
     pub unread_reactions: Vec<crate::telegram::envelope::ReactionType>,
+    /// `message.contains_unread_mention`: true when the message mentions or
+    /// replies to the current user and has not been read yet.
+    pub contains_unread_mention: bool,
 }
 
 /// `messageTopic*` (TDLib 1.8.67, lines 3001–3010).
@@ -104,6 +107,11 @@ impl ParsedMessage {
     /// The comment / reply thread it sits in.
     pub fn thread_id(&self) -> Option<i64> {
         self.extras.thread_id()
+    }
+
+    /// `message.contains_unread_mention`: mentions and replies to our own messages.
+    pub fn contains_unread_mention(&self) -> bool {
+        self.extras.contains_unread_mention
     }
 }
 
@@ -816,6 +824,7 @@ pub(crate) fn parse_message_extras(value: &Value) -> MessageExtras {
             .filter_map(crate::telegram::envelope::message_reactions::parse_unread_reaction)
             .map(|unread| unread.reaction_type)
             .collect(),
+        contains_unread_mention: flag(value, "contains_unread_mention"),
         summary_language: value
             .get("summary_language_code")
             .and_then(Value::as_str)
@@ -1010,5 +1019,27 @@ mod scheduling_tests {
                 repeat_period: 0
             })
         );
+    }
+
+    #[test]
+    fn parse_message_keeps_contains_unread_mention() {
+        let mentioned = json!({
+            "id": 10,
+            "chat_id": 20,
+            "is_outgoing": false,
+            "contains_unread_mention": true,
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "@you ping", "entities": []}}
+        });
+        let parsed = super::parse_message(&mentioned).expect("mentioned message parses");
+        assert!(parsed.contains_unread_mention());
+
+        let ordinary = json!({
+            "id": 11,
+            "chat_id": 20,
+            "is_outgoing": false,
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hello", "entities": []}}
+        });
+        let parsed = super::parse_message(&ordinary).expect("ordinary message parses");
+        assert!(!parsed.contains_unread_mention());
     }
 }

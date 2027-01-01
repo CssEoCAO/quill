@@ -273,9 +273,9 @@ pub struct NotifyInput<'a> {
     /// Resolved chat title (`ChatSummary::title`); `None` when the chat is
     /// unknown to the reducer.
     pub chat_title: Option<&'a str>,
-    /// Effective mute for this chat (`Session::effective_muted`): the chat's
-    /// exception mute, plus the scope default's `mute_for` when the chat
-    /// keeps `use_default_mute_for`.
+    /// Effective mute for this message: the forum topic's exception mute when
+    /// applicable, else the chat's exception mute, else the community/scope
+    /// default when `use_default_mute_for` is set.
     pub chat_muted: bool,
     /// `ChatSummary::last_read_inbox_message_id` when the chat is known.
     pub last_read_inbox_message_id: Option<MessageId>,
@@ -295,10 +295,16 @@ pub struct NotifyInput<'a> {
     /// The sender's name when it is not the chat itself (a group member),
     /// shown before the text as tdesktop's `notificationHeader`.
     pub sender_name: Option<&'a str>,
-    /// Effective "notify about pinned messages" (the chat's
-    /// `disable_pinned_message_notifications`, or the scope default's when
-    /// the chat keeps `use_default_...`).
+    /// Effective "notify about pinned messages" (the topic's, chat's,
+    /// community's, or scope default's
+    /// `disable_pinned_message_notifications`, inverted).
     pub pinned_allowed: bool,
+    /// Effective "notify about mentions" (the topic's, chat's, community's, or
+    /// scope default's `disable_mention_notifications`, inverted). When true, a
+    /// message with `contains_unread_mention` still notifies even if the chat
+    /// or forum topic is muted (TDLib `chatNotificationSettings`: when
+    /// disabled, mention notifications behave like ordinary unread messages).
+    pub mentions_allowed: bool,
     /// "Contact joined Telegram" allowance: the inverse of TDLib's
     /// `disable_contact_registered_notifications` option.
     pub contact_joined_allowed: bool,
@@ -329,8 +335,10 @@ pub fn notify_event(content: &crate::telegram::envelope::MessageContent) -> Opti
 ///
 /// Rules (see DECISIONS.md Phase 8.1):
 /// 1. Outgoing messages never notify.
-/// 2. Effectively muted chats (exception mute, or scope default mute via
-///    `use_default_mute_for`) never notify.
+/// 2. Effectively muted chats or forum topics (topic/chat exception mute, or
+///    community/scope default mute via `use_default_mute_for`) do not notify,
+///    except for messages carrying `contains_unread_mention` when
+///    `mentions_allowed` is true.
 /// 3. Messages at or below `last_read_inbox_message_id` never notify
 ///    (already read — e.g. a server echo of a read message).
 /// 4. The currently open chat does not notify *while the app is active*;
@@ -345,7 +353,8 @@ pub fn decide_notify(input: &NotifyInput) -> Option<OsNotification> {
     if message.is_outgoing {
         return None;
     }
-    if input.chat_muted {
+    let mention_bypasses_mute = message.contains_unread_mention() && input.mentions_allowed;
+    if input.chat_muted && !mention_bypasses_mute {
         return None;
     }
     let chat_id = message.chat_id;
